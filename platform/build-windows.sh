@@ -316,9 +316,9 @@ info "--- same answers as Linux? (ground-truth ladder)"
 cat <<'REF'
    Reference, PSNR dB of the interpolated frames, the production shader (shaders/bidirectional.glsl), 24->60,
    measured on an Apple M5 through MoltenVK at platform/README.md's pins (not yet measured on Windows):
-     L1_trans_8px     75.95
-     L2_trans_16px    73.43
-     L9_occlusion     47.80
+     L1_trans_8px     77.10
+     L2_trans_16px    76.13
+     L9_occlusion     48.12
    Another GPU, driver or pin moves these by driver and compiler noise; whole decibels mean something is wrong.
 REF
 if [ -f "$HERE/../evaluation/synthetic/bench.sh" ]; then
