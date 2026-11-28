@@ -28,7 +28,7 @@ switches, in the order they were built up (each needs the ones it names):
     SEED_SYM        the B->A temporal seed trusted by the previous pair's round trip, as A->B's is
     SUBPEL          sub-pixel refinement at half resolution (equiangular fit, its self-reference bias removed)
     SYM_WARP        the final warp from both fields, each inverted at the output instant, drawn from both frames
-                    where the point round-trips
+                    where the point round-trips (FLOW_H_BA refined without variational passes, to keep 60 fps)
     EDGE_CLAMP      a fused B->A twin's neighbour reads clamped at the frame's edge, as its A->B partner's are
 
 THE OUTPUTS.

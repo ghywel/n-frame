@@ -47,7 +47,8 @@ A fence holds whole statements or whole passes, and every branch of one balances
 The last five are the base's corrections (PROP_SYM, SEED_SYM, EDGE_CLAMP: the two directions computed alike;
 SUBPEL: the field's precision; SYM_WARP: the warp uses both fields), each confirmed to fix what it targets with
 `evaluation/synthetic/exact.py`, `evaluation/footage/reversal.py` and withheld real frames. With all five, the
-production shader runs at 62 fps where it ran at 70 (1080p, 24 -> 48, an M5).
+production shader runs at 69 fps where it ran at 72 (1080p, 24 -> 60, an M5): SYM_WARP's B->A field skips the
+variational passes, which cost a further 1 ms for the same accuracy.
 
 ## Making the shaders
 

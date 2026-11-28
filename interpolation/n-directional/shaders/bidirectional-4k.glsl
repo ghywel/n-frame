@@ -4567,7 +4567,6 @@ vec4 hook() {
 
     return vec4(best, 0.0, 0.0);
 }
-
 //!HOOK FRAME_MIX
 //!BIND HOOKED
 //!SAVE LUMA_A_H
