@@ -1,8 +1,8 @@
 // =====================================================================
 // GENERATED FILE -- DO NOT EDIT. Made by interpolation/n-directional/generators/generate.py from
 // source/bidirectional.glsl; edit the source and regenerate.
-// Switches on: PRODUCTION WARP_VOTE BRANCH_MEMORY FAR_ADOPT ONE_SIDED
-// Switches off: PROP_SYM SEED_SYM SUBPEL SYM_WARP EDGE_CLAMP
+// Switches on: PRODUCTION WARP_VOTE BRANCH_MEMORY FAR_ADOPT ONE_SIDED PROP_SYM SEED_SYM SUBPEL SYM_WARP EDGE_CLAMP
+// Switches off: (none)
 // The production shader.
 // Dead passes pruned: PRUNE=2 (prune_passes.py, fused twins included).
 // =====================================================================
@@ -838,6 +838,11 @@ vec4 hook() {
 //!FORMAT rgba32f
 //!STORAGE
 
+//!TEXTURE FLOW_E_AB_PREV
+//!SIZE 480 270
+//!FORMAT rgba32f
+//!STORAGE
+
 //!HOOK FRAME_MIX
 //!BIND FLOW_E_AB_CACHE
 //!BIND LUMA_A_E
@@ -847,6 +852,7 @@ vec4 hook() {
 //!BIND LUMA_A_S
 //!BIND FLOW_E_BA_CACHE
 //!BIND LUMA_B_S
+//!BIND FLOW_E_AB_PREV
 //!BIND GLOBAL_SHIFT
 //!BIND ALIAS_E_AB_ST
 //!BIND ALIAS_E_M_ST
@@ -1000,6 +1006,9 @@ vec4 hook() {
     // Refine each coarse seed. The temporal seed (c) and prior (tl) count only where the previous pair's vector here
     // round-trips through the previous B->A field to within SEED_RT_MAX.
     vec2 prev_e = imageLoad(FLOW_E_AB_CACHE, coord).xy * LUMA_A_E_pt;
+    // SEED_SYM: keep the previous pair's A->B vector before this pass overwrites it, so the B->A pass checks its
+    // temporal seed against the previous pair's round trip, as this pass does (it reads the previous B->A field).
+    imageStore(FLOW_E_AB_PREV, coord, imageLoad(FLOW_E_AB_CACHE, coord));
     ivec2 rcoord = clamp(ivec2((uv_a + prev_e) * LUMA_A_E_size), ivec2(0), ivec2(LUMA_A_E_size) - 1);
     vec2 prev_rev = imageLoad(FLOW_E_BA_CACHE, rcoord).xy * LUMA_A_E_pt;
     float rt = length((prev_e + prev_rev) / LUMA_A_E_pt);
@@ -1109,6 +1118,7 @@ vec4 hook() {
 //!BIND LUMA_B_S
 //!BIND FLOW_E_AB_CACHE
 //!BIND LUMA_A_S
+//!BIND FLOW_E_AB_PREV
 //!BIND GLOBAL_SHIFT
 //!BIND ALIAS_E_BA_ST
 //!BIND ALIAS_E_M_ST
@@ -1244,7 +1254,7 @@ vec4 hook() {
     // Refine each coarse seed; the temporal seed and prior only where the previous flow round-trips (as in A->B).
     vec2 prev_e = imageLoad(FLOW_E_BA_CACHE, coord).xy * LUMA_A_E_pt;
     ivec2 rcoord = clamp(ivec2((uv_b + prev_e) * LUMA_A_E_size), ivec2(0), ivec2(LUMA_A_E_size) - 1);
-    vec2 prev_rev = imageLoad(FLOW_E_AB_CACHE, rcoord).xy * LUMA_A_E_pt;
+    vec2 prev_rev = imageLoad(FLOW_E_AB_PREV, rcoord).xy * LUMA_A_E_pt;
     float rt = length((prev_e + prev_rev) / LUMA_A_E_pt);
     bool trusted = rt < SEED_RT_MAX && length(prev_e) > 0.0;
     float tl = trusted ? SEED_TEMP_LAMBDA : 0.0;
@@ -1359,18 +1369,28 @@ float prop_conf(vec2 uv) {
         }
     return clamp((hi - lo) / PROP_CONF_FULL, 0.0, 1.0);
 }
+// PROP_SYM: the B->A field lives on frame B's texels, so its confidence is frame B's contrast.
+float prop_conf_b(vec2 uv) {
+    float lo = 1.0, hi = 0.0;
+    for (int y = -2; y <= 2; y++)
+        for (int x = -2; x <= 2; x++) {
+            float l = LUMA_B_E_tex(uv + vec2(float(x), float(y)) * LUMA_B_E_pt).r;
+            lo = min(lo, l); hi = max(hi, l);
+        }
+    return clamp((hi - lo) / PROP_CONF_FULL, 0.0, 1.0);
+}
 
 void hook_ba() {
     vec2 uv = FLOW_E_BA_RAW_pos;
     vec2 own = FLOW_E_BA_RAW_tex(uv).xy;
-    float c_own = prop_conf(uv);
+    float c_own = prop_conf_b(uv);
     vec2 acc = vec2(0.0);
     float wsum = 0.0;
     for (int y = -2; y <= 2; y++)
         for (int x = -2; x <= 2; x++) {
             if (x == 0 && y == 0) continue;
             vec2 o = vec2(float(x), float(y)) * FLOW_E_BA_RAW_pt;
-            float w = prop_conf(uv + o) / (1.0 + 0.5 * float(abs(x) + abs(y)));
+            float w = prop_conf_b(uv + o) / (1.0 + 0.5 * float(abs(x) + abs(y)));
             acc += w * FLOW_E_BA_RAW_tex(uv + o).xy;
             wsum += w;
         }
@@ -1429,19 +1449,29 @@ float prop_conf(vec2 uv) {
         }
     return clamp((hi - lo) / PROP_CONF_FULL, 0.0, 1.0);
 }
+// PROP_SYM: the B->A field lives on frame B's texels, so its confidence is frame B's contrast.
+float prop_conf_b(vec2 uv) {
+    float lo = 1.0, hi = 0.0;
+    for (int y = -2; y <= 2; y++)
+        for (int x = -2; x <= 2; x++) {
+            float l = LUMA_B_E_tex(uv + vec2(float(x), float(y)) * LUMA_B_E_pt).r;
+            lo = min(lo, l); hi = max(hi, l);
+        }
+    return clamp((hi - lo) / PROP_CONF_FULL, 0.0, 1.0);
+}
 
 void hook_ba() {
     vec2 uv = FLOW_E_AB_PROP_pos;
     vec2 own = imageLoad(FLOW_E_BA_PROP_ST1, ivec2(floor((FLOW_E_AB_PROP_size) * (uv)))).xy;
-    float c_own = prop_conf(uv);
+    float c_own = prop_conf_b(uv);
     vec2 acc = vec2(0.0);
     float wsum = 0.0;
     for (int y = -2; y <= 2; y++)
         for (int x = -2; x <= 2; x++) {
             if (x == 0 && y == 0) continue;
             vec2 o = vec2(float(x), float(y)) * FLOW_E_AB_PROP_pt;
-            float w = prop_conf(uv + o) / (1.0 + 0.5 * float(abs(x) + abs(y)));
-            acc += w * imageLoad(FLOW_E_BA_PROP_ST1, ivec2(floor((FLOW_E_AB_PROP_size) * (uv + o)))).xy;
+            float w = prop_conf_b(uv + o) / (1.0 + 0.5 * float(abs(x) + abs(y)));
+            acc += w * imageLoad(FLOW_E_BA_PROP_ST1, clamp(ivec2(floor((FLOW_E_AB_PROP_size) * (uv + o))), ivec2(0), ivec2(FLOW_E_AB_PROP_size) - 1)).xy;
             wsum += w;
         }
     float w_own = PROP_SELF_WEIGHT * c_own * c_own;
@@ -1499,19 +1529,29 @@ float prop_conf(vec2 uv) {
         }
     return clamp((hi - lo) / PROP_CONF_FULL, 0.0, 1.0);
 }
+// PROP_SYM: the B->A field lives on frame B's texels, so its confidence is frame B's contrast.
+float prop_conf_b(vec2 uv) {
+    float lo = 1.0, hi = 0.0;
+    for (int y = -2; y <= 2; y++)
+        for (int x = -2; x <= 2; x++) {
+            float l = LUMA_B_E_tex(uv + vec2(float(x), float(y)) * LUMA_B_E_pt).r;
+            lo = min(lo, l); hi = max(hi, l);
+        }
+    return clamp((hi - lo) / PROP_CONF_FULL, 0.0, 1.0);
+}
 
 void hook_ba() {
     vec2 uv = FLOW_E_AB_PROP_pos;
     vec2 own = imageLoad(FLOW_E_BA_PROP_ST2, ivec2(floor((FLOW_E_AB_PROP_size) * (uv)))).xy;
-    float c_own = prop_conf(uv);
+    float c_own = prop_conf_b(uv);
     vec2 acc = vec2(0.0);
     float wsum = 0.0;
     for (int y = -2; y <= 2; y++)
         for (int x = -2; x <= 2; x++) {
             if (x == 0 && y == 0) continue;
             vec2 o = vec2(float(x), float(y)) * FLOW_E_AB_PROP_pt;
-            float w = prop_conf(uv + o) / (1.0 + 0.5 * float(abs(x) + abs(y)));
-            acc += w * imageLoad(FLOW_E_BA_PROP_ST2, ivec2(floor((FLOW_E_AB_PROP_size) * (uv + o)))).xy;
+            float w = prop_conf_b(uv + o) / (1.0 + 0.5 * float(abs(x) + abs(y)));
+            acc += w * imageLoad(FLOW_E_BA_PROP_ST2, clamp(ivec2(floor((FLOW_E_AB_PROP_size) * (uv + o))), ivec2(0), ivec2(FLOW_E_AB_PROP_size) - 1)).xy;
             wsum += w;
         }
     float w_own = PROP_SELF_WEIGHT * c_own * c_own;
@@ -5014,6 +5054,366 @@ vec4 hook() {
     float denom = VAR_ALPHA * VAR_ALPHA + Ix * Ix + Iy * Iy;
     return vec4(favg - vec2(Ix, Iy) * (rho / denom), 0.0, 0.0);
 }
+//!HOOK FRAME_MIX
+//!BIND FLOW_Q_BA
+//!BIND LUMA_B_Q
+//!BIND LUMA_A_Q
+//!SAVE FLOW_Q_BA
+//!WIDTH HOOKED.w 4 /
+//!HEIGHT HOOKED.h 4 /
+//!COMPONENTS 2
+//!DESC [bi] variational Q B->A (iter 1)
+// One Horn-Schunck-style step (quarter texels): the luma-weighted mean of the 8 neighbours' flow (Gaussian in luma
+// difference, sigma VAR_SIGMA_LUMA), corrected along A's gradient at the warped point; VAR_ALPHA weights smoothness.
+const float VAR_ALPHA = 0.3;
+const float VAR_SIGMA_LUMA = 0.08;
+vec4 hook() {
+    vec2 uv = FLOW_Q_BA_pos;
+    vec2 f0 = FLOW_Q_BA_tex(uv).xy;
+    vec2 pt = LUMA_B_Q_pt;
+
+    float cl = LUMA_B_Q_tex(uv).r;
+    vec2 acc = vec2(0.0);
+    float wsum = 0.0;
+    for (int y = -1; y <= 1; y++) {
+        for (int x = -1; x <= 1; x++) {
+            if (x == 0 && y == 0) continue;
+            vec2 o = vec2(float(x), float(y)) * pt;
+            float dl = LUMA_B_Q_tex(uv + o).r - cl;
+            float ws = (x == 0 || y == 0) ? 1.0 : 0.70710678;
+            float w = ws * exp(-(dl * dl) / (2.0 * VAR_SIGMA_LUMA * VAR_SIGMA_LUMA));
+            vec2 nf = FLOW_Q_BA_tex(uv + o).xy;
+            acc += nf * w;
+            wsum += w;
+        }
+    }
+    vec2 favg = wsum > 0.0001 ? acc / wsum : f0;
+
+    vec2 wuv = uv + f0 * pt;
+    float It = LUMA_A_Q_tex(wuv).r - LUMA_B_Q_tex(uv).r;
+    float Ix = (LUMA_A_Q_tex(wuv + vec2(pt.x, 0.0)).r - LUMA_A_Q_tex(wuv - vec2(pt.x, 0.0)).r) * 0.5;
+    float Iy = (LUMA_A_Q_tex(wuv + vec2(0.0, pt.y)).r - LUMA_A_Q_tex(wuv - vec2(0.0, pt.y)).r) * 0.5;
+
+    vec2 g = favg - f0;
+    float rho = Ix * g.x + Iy * g.y + It;
+    float denom = VAR_ALPHA * VAR_ALPHA + Ix * Ix + Iy * Iy;
+    return vec4(favg - vec2(Ix, Iy) * (rho / denom), 0.0, 0.0);
+}
+//!HOOK FRAME_MIX
+//!BIND FLOW_Q_BA
+//!BIND LUMA_B_Q
+//!BIND LUMA_A_Q
+//!SAVE FLOW_Q_BA
+//!WIDTH HOOKED.w 4 /
+//!HEIGHT HOOKED.h 4 /
+//!COMPONENTS 2
+//!DESC [bi] variational Q B->A (iter 2)
+// One Horn-Schunck-style step (quarter texels): the luma-weighted mean of the 8 neighbours' flow (Gaussian in luma
+// difference, sigma VAR_SIGMA_LUMA), corrected along A's gradient at the warped point; VAR_ALPHA weights smoothness.
+const float VAR_ALPHA = 0.3;
+const float VAR_SIGMA_LUMA = 0.08;
+vec4 hook() {
+    vec2 uv = FLOW_Q_BA_pos;
+    vec2 f0 = FLOW_Q_BA_tex(uv).xy;
+    vec2 pt = LUMA_B_Q_pt;
+
+    float cl = LUMA_B_Q_tex(uv).r;
+    vec2 acc = vec2(0.0);
+    float wsum = 0.0;
+    for (int y = -1; y <= 1; y++) {
+        for (int x = -1; x <= 1; x++) {
+            if (x == 0 && y == 0) continue;
+            vec2 o = vec2(float(x), float(y)) * pt;
+            float dl = LUMA_B_Q_tex(uv + o).r - cl;
+            float ws = (x == 0 || y == 0) ? 1.0 : 0.70710678;
+            float w = ws * exp(-(dl * dl) / (2.0 * VAR_SIGMA_LUMA * VAR_SIGMA_LUMA));
+            vec2 nf = FLOW_Q_BA_tex(uv + o).xy;
+            acc += nf * w;
+            wsum += w;
+        }
+    }
+    vec2 favg = wsum > 0.0001 ? acc / wsum : f0;
+
+    vec2 wuv = uv + f0 * pt;
+    float It = LUMA_A_Q_tex(wuv).r - LUMA_B_Q_tex(uv).r;
+    float Ix = (LUMA_A_Q_tex(wuv + vec2(pt.x, 0.0)).r - LUMA_A_Q_tex(wuv - vec2(pt.x, 0.0)).r) * 0.5;
+    float Iy = (LUMA_A_Q_tex(wuv + vec2(0.0, pt.y)).r - LUMA_A_Q_tex(wuv - vec2(0.0, pt.y)).r) * 0.5;
+
+    vec2 g = favg - f0;
+    float rho = Ix * g.x + Iy * g.y + It;
+    float denom = VAR_ALPHA * VAR_ALPHA + Ix * Ix + Iy * Iy;
+    return vec4(favg - vec2(Ix, Iy) * (rho / denom), 0.0, 0.0);
+}
+//!HOOK FRAME_MIX
+//!BIND FLOW_Q_BA
+//!BIND LUMA_B_Q
+//!BIND LUMA_A_Q
+//!SAVE FLOW_Q_BA
+//!WIDTH HOOKED.w 4 /
+//!HEIGHT HOOKED.h 4 /
+//!COMPONENTS 2
+//!DESC [bi] variational Q B->A (iter 3)
+// One Horn-Schunck-style step (quarter texels): the luma-weighted mean of the 8 neighbours' flow (Gaussian in luma
+// difference, sigma VAR_SIGMA_LUMA), corrected along A's gradient at the warped point; VAR_ALPHA weights smoothness.
+const float VAR_ALPHA = 0.3;
+const float VAR_SIGMA_LUMA = 0.08;
+vec4 hook() {
+    vec2 uv = FLOW_Q_BA_pos;
+    vec2 f0 = FLOW_Q_BA_tex(uv).xy;
+    vec2 pt = LUMA_B_Q_pt;
+
+    float cl = LUMA_B_Q_tex(uv).r;
+    vec2 acc = vec2(0.0);
+    float wsum = 0.0;
+    for (int y = -1; y <= 1; y++) {
+        for (int x = -1; x <= 1; x++) {
+            if (x == 0 && y == 0) continue;
+            vec2 o = vec2(float(x), float(y)) * pt;
+            float dl = LUMA_B_Q_tex(uv + o).r - cl;
+            float ws = (x == 0 || y == 0) ? 1.0 : 0.70710678;
+            float w = ws * exp(-(dl * dl) / (2.0 * VAR_SIGMA_LUMA * VAR_SIGMA_LUMA));
+            vec2 nf = FLOW_Q_BA_tex(uv + o).xy;
+            acc += nf * w;
+            wsum += w;
+        }
+    }
+    vec2 favg = wsum > 0.0001 ? acc / wsum : f0;
+
+    vec2 wuv = uv + f0 * pt;
+    float It = LUMA_A_Q_tex(wuv).r - LUMA_B_Q_tex(uv).r;
+    float Ix = (LUMA_A_Q_tex(wuv + vec2(pt.x, 0.0)).r - LUMA_A_Q_tex(wuv - vec2(pt.x, 0.0)).r) * 0.5;
+    float Iy = (LUMA_A_Q_tex(wuv + vec2(0.0, pt.y)).r - LUMA_A_Q_tex(wuv - vec2(0.0, pt.y)).r) * 0.5;
+
+    vec2 g = favg - f0;
+    float rho = Ix * g.x + Iy * g.y + It;
+    float denom = VAR_ALPHA * VAR_ALPHA + Ix * Ix + Iy * Iy;
+    return vec4(favg - vec2(Ix, Iy) * (rho / denom), 0.0, 0.0);
+}
+//!HOOK FRAME_MIX
+//!BIND FLOW_Q_BA
+//!BIND LUMA_B_Q
+//!BIND LUMA_A_Q
+//!SAVE FLOW_Q_BA
+//!WIDTH HOOKED.w 4 /
+//!HEIGHT HOOKED.h 4 /
+//!COMPONENTS 2
+//!DESC [bi] variational Q B->A (iter 4)
+// One Horn-Schunck-style step (quarter texels): the luma-weighted mean of the 8 neighbours' flow (Gaussian in luma
+// difference, sigma VAR_SIGMA_LUMA), corrected along A's gradient at the warped point; VAR_ALPHA weights smoothness.
+const float VAR_ALPHA = 0.3;
+const float VAR_SIGMA_LUMA = 0.08;
+vec4 hook() {
+    vec2 uv = FLOW_Q_BA_pos;
+    vec2 f0 = FLOW_Q_BA_tex(uv).xy;
+    vec2 pt = LUMA_B_Q_pt;
+
+    float cl = LUMA_B_Q_tex(uv).r;
+    vec2 acc = vec2(0.0);
+    float wsum = 0.0;
+    for (int y = -1; y <= 1; y++) {
+        for (int x = -1; x <= 1; x++) {
+            if (x == 0 && y == 0) continue;
+            vec2 o = vec2(float(x), float(y)) * pt;
+            float dl = LUMA_B_Q_tex(uv + o).r - cl;
+            float ws = (x == 0 || y == 0) ? 1.0 : 0.70710678;
+            float w = ws * exp(-(dl * dl) / (2.0 * VAR_SIGMA_LUMA * VAR_SIGMA_LUMA));
+            vec2 nf = FLOW_Q_BA_tex(uv + o).xy;
+            acc += nf * w;
+            wsum += w;
+        }
+    }
+    vec2 favg = wsum > 0.0001 ? acc / wsum : f0;
+
+    vec2 wuv = uv + f0 * pt;
+    float It = LUMA_A_Q_tex(wuv).r - LUMA_B_Q_tex(uv).r;
+    float Ix = (LUMA_A_Q_tex(wuv + vec2(pt.x, 0.0)).r - LUMA_A_Q_tex(wuv - vec2(pt.x, 0.0)).r) * 0.5;
+    float Iy = (LUMA_A_Q_tex(wuv + vec2(0.0, pt.y)).r - LUMA_A_Q_tex(wuv - vec2(0.0, pt.y)).r) * 0.5;
+
+    vec2 g = favg - f0;
+    float rho = Ix * g.x + Iy * g.y + It;
+    float denom = VAR_ALPHA * VAR_ALPHA + Ix * Ix + Iy * Iy;
+    return vec4(favg - vec2(Ix, Iy) * (rho / denom), 0.0, 0.0);
+}
+//!HOOK FRAME_MIX
+//!BIND FLOW_Q_BA
+//!BIND LUMA_B_Q
+//!BIND LUMA_A_Q
+//!SAVE FLOW_Q_BA
+//!WIDTH HOOKED.w 4 /
+//!HEIGHT HOOKED.h 4 /
+//!COMPONENTS 2
+//!DESC [bi] variational Q B->A (iter 5)
+// One Horn-Schunck-style step (quarter texels): the luma-weighted mean of the 8 neighbours' flow (Gaussian in luma
+// difference, sigma VAR_SIGMA_LUMA), corrected along A's gradient at the warped point; VAR_ALPHA weights smoothness.
+const float VAR_ALPHA = 0.3;
+const float VAR_SIGMA_LUMA = 0.08;
+vec4 hook() {
+    vec2 uv = FLOW_Q_BA_pos;
+    vec2 f0 = FLOW_Q_BA_tex(uv).xy;
+    vec2 pt = LUMA_B_Q_pt;
+
+    float cl = LUMA_B_Q_tex(uv).r;
+    vec2 acc = vec2(0.0);
+    float wsum = 0.0;
+    for (int y = -1; y <= 1; y++) {
+        for (int x = -1; x <= 1; x++) {
+            if (x == 0 && y == 0) continue;
+            vec2 o = vec2(float(x), float(y)) * pt;
+            float dl = LUMA_B_Q_tex(uv + o).r - cl;
+            float ws = (x == 0 || y == 0) ? 1.0 : 0.70710678;
+            float w = ws * exp(-(dl * dl) / (2.0 * VAR_SIGMA_LUMA * VAR_SIGMA_LUMA));
+            vec2 nf = FLOW_Q_BA_tex(uv + o).xy;
+            acc += nf * w;
+            wsum += w;
+        }
+    }
+    vec2 favg = wsum > 0.0001 ? acc / wsum : f0;
+
+    vec2 wuv = uv + f0 * pt;
+    float It = LUMA_A_Q_tex(wuv).r - LUMA_B_Q_tex(uv).r;
+    float Ix = (LUMA_A_Q_tex(wuv + vec2(pt.x, 0.0)).r - LUMA_A_Q_tex(wuv - vec2(pt.x, 0.0)).r) * 0.5;
+    float Iy = (LUMA_A_Q_tex(wuv + vec2(0.0, pt.y)).r - LUMA_A_Q_tex(wuv - vec2(0.0, pt.y)).r) * 0.5;
+
+    vec2 g = favg - f0;
+    float rho = Ix * g.x + Iy * g.y + It;
+    float denom = VAR_ALPHA * VAR_ALPHA + Ix * Ix + Iy * Iy;
+    return vec4(favg - vec2(Ix, Iy) * (rho / denom), 0.0, 0.0);
+}
+//!HOOK FRAME_MIX
+//!BIND FLOW_Q_BA
+//!BIND LUMA_B_Q
+//!BIND LUMA_A_Q
+//!SAVE FLOW_Q_BA
+//!WIDTH HOOKED.w 4 /
+//!HEIGHT HOOKED.h 4 /
+//!COMPONENTS 2
+//!DESC [bi] variational Q B->A (iter 6)
+// One Horn-Schunck-style step (quarter texels): the luma-weighted mean of the 8 neighbours' flow (Gaussian in luma
+// difference, sigma VAR_SIGMA_LUMA), corrected along A's gradient at the warped point; VAR_ALPHA weights smoothness.
+const float VAR_ALPHA = 0.3;
+const float VAR_SIGMA_LUMA = 0.08;
+vec4 hook() {
+    vec2 uv = FLOW_Q_BA_pos;
+    vec2 f0 = FLOW_Q_BA_tex(uv).xy;
+    vec2 pt = LUMA_B_Q_pt;
+
+    float cl = LUMA_B_Q_tex(uv).r;
+    vec2 acc = vec2(0.0);
+    float wsum = 0.0;
+    for (int y = -1; y <= 1; y++) {
+        for (int x = -1; x <= 1; x++) {
+            if (x == 0 && y == 0) continue;
+            vec2 o = vec2(float(x), float(y)) * pt;
+            float dl = LUMA_B_Q_tex(uv + o).r - cl;
+            float ws = (x == 0 || y == 0) ? 1.0 : 0.70710678;
+            float w = ws * exp(-(dl * dl) / (2.0 * VAR_SIGMA_LUMA * VAR_SIGMA_LUMA));
+            vec2 nf = FLOW_Q_BA_tex(uv + o).xy;
+            acc += nf * w;
+            wsum += w;
+        }
+    }
+    vec2 favg = wsum > 0.0001 ? acc / wsum : f0;
+
+    vec2 wuv = uv + f0 * pt;
+    float It = LUMA_A_Q_tex(wuv).r - LUMA_B_Q_tex(uv).r;
+    float Ix = (LUMA_A_Q_tex(wuv + vec2(pt.x, 0.0)).r - LUMA_A_Q_tex(wuv - vec2(pt.x, 0.0)).r) * 0.5;
+    float Iy = (LUMA_A_Q_tex(wuv + vec2(0.0, pt.y)).r - LUMA_A_Q_tex(wuv - vec2(0.0, pt.y)).r) * 0.5;
+
+    vec2 g = favg - f0;
+    float rho = Ix * g.x + Iy * g.y + It;
+    float denom = VAR_ALPHA * VAR_ALPHA + Ix * Ix + Iy * Iy;
+    return vec4(favg - vec2(Ix, Iy) * (rho / denom), 0.0, 0.0);
+}
+//!HOOK FRAME_MIX
+//!BIND FLOW_Q_BA
+//!BIND LUMA_B_Q
+//!BIND LUMA_A_Q
+//!SAVE FLOW_Q_BA
+//!WIDTH HOOKED.w 4 /
+//!HEIGHT HOOKED.h 4 /
+//!COMPONENTS 2
+//!DESC [bi] variational Q B->A (iter 7)
+// One Horn-Schunck-style step (quarter texels): the luma-weighted mean of the 8 neighbours' flow (Gaussian in luma
+// difference, sigma VAR_SIGMA_LUMA), corrected along A's gradient at the warped point; VAR_ALPHA weights smoothness.
+const float VAR_ALPHA = 0.3;
+const float VAR_SIGMA_LUMA = 0.08;
+vec4 hook() {
+    vec2 uv = FLOW_Q_BA_pos;
+    vec2 f0 = FLOW_Q_BA_tex(uv).xy;
+    vec2 pt = LUMA_B_Q_pt;
+
+    float cl = LUMA_B_Q_tex(uv).r;
+    vec2 acc = vec2(0.0);
+    float wsum = 0.0;
+    for (int y = -1; y <= 1; y++) {
+        for (int x = -1; x <= 1; x++) {
+            if (x == 0 && y == 0) continue;
+            vec2 o = vec2(float(x), float(y)) * pt;
+            float dl = LUMA_B_Q_tex(uv + o).r - cl;
+            float ws = (x == 0 || y == 0) ? 1.0 : 0.70710678;
+            float w = ws * exp(-(dl * dl) / (2.0 * VAR_SIGMA_LUMA * VAR_SIGMA_LUMA));
+            vec2 nf = FLOW_Q_BA_tex(uv + o).xy;
+            acc += nf * w;
+            wsum += w;
+        }
+    }
+    vec2 favg = wsum > 0.0001 ? acc / wsum : f0;
+
+    vec2 wuv = uv + f0 * pt;
+    float It = LUMA_A_Q_tex(wuv).r - LUMA_B_Q_tex(uv).r;
+    float Ix = (LUMA_A_Q_tex(wuv + vec2(pt.x, 0.0)).r - LUMA_A_Q_tex(wuv - vec2(pt.x, 0.0)).r) * 0.5;
+    float Iy = (LUMA_A_Q_tex(wuv + vec2(0.0, pt.y)).r - LUMA_A_Q_tex(wuv - vec2(0.0, pt.y)).r) * 0.5;
+
+    vec2 g = favg - f0;
+    float rho = Ix * g.x + Iy * g.y + It;
+    float denom = VAR_ALPHA * VAR_ALPHA + Ix * Ix + Iy * Iy;
+    return vec4(favg - vec2(Ix, Iy) * (rho / denom), 0.0, 0.0);
+}
+//!HOOK FRAME_MIX
+//!BIND FLOW_Q_BA
+//!BIND LUMA_B_Q
+//!BIND LUMA_A_Q
+//!SAVE FLOW_Q_BA
+//!WIDTH HOOKED.w 4 /
+//!HEIGHT HOOKED.h 4 /
+//!COMPONENTS 2
+//!DESC [bi] variational Q B->A (iter 8)
+// One Horn-Schunck-style step (quarter texels): the luma-weighted mean of the 8 neighbours' flow (Gaussian in luma
+// difference, sigma VAR_SIGMA_LUMA), corrected along A's gradient at the warped point; VAR_ALPHA weights smoothness.
+const float VAR_ALPHA = 0.3;
+const float VAR_SIGMA_LUMA = 0.08;
+vec4 hook() {
+    vec2 uv = FLOW_Q_BA_pos;
+    vec2 f0 = FLOW_Q_BA_tex(uv).xy;
+    vec2 pt = LUMA_B_Q_pt;
+
+    float cl = LUMA_B_Q_tex(uv).r;
+    vec2 acc = vec2(0.0);
+    float wsum = 0.0;
+    for (int y = -1; y <= 1; y++) {
+        for (int x = -1; x <= 1; x++) {
+            if (x == 0 && y == 0) continue;
+            vec2 o = vec2(float(x), float(y)) * pt;
+            float dl = LUMA_B_Q_tex(uv + o).r - cl;
+            float ws = (x == 0 || y == 0) ? 1.0 : 0.70710678;
+            float w = ws * exp(-(dl * dl) / (2.0 * VAR_SIGMA_LUMA * VAR_SIGMA_LUMA));
+            vec2 nf = FLOW_Q_BA_tex(uv + o).xy;
+            acc += nf * w;
+            wsum += w;
+        }
+    }
+    vec2 favg = wsum > 0.0001 ? acc / wsum : f0;
+
+    vec2 wuv = uv + f0 * pt;
+    float It = LUMA_A_Q_tex(wuv).r - LUMA_B_Q_tex(uv).r;
+    float Ix = (LUMA_A_Q_tex(wuv + vec2(pt.x, 0.0)).r - LUMA_A_Q_tex(wuv - vec2(pt.x, 0.0)).r) * 0.5;
+    float Iy = (LUMA_A_Q_tex(wuv + vec2(0.0, pt.y)).r - LUMA_A_Q_tex(wuv - vec2(0.0, pt.y)).r) * 0.5;
+
+    vec2 g = favg - f0;
+    float rho = Ix * g.x + Iy * g.y + It;
+    float denom = VAR_ALPHA * VAR_ALPHA + Ix * Ix + Iy * Iy;
+    return vec4(favg - vec2(Ix, Iy) * (rho / denom), 0.0, 0.0);
+}
 // ---------------------------------------------------------------------
 // VECTOR MEDIAN at Q (4x downsampled), 2 passes per direction.
 //
@@ -5295,6 +5695,73 @@ vec4 hook() {
     return result;
 }
 
+//!HOOK FRAME_MIX
+//!BIND FLOW_Q_BA
+//!SAVE FLOW_Q_BA
+//!WIDTH HOOKED.w 4 /
+//!HEIGHT HOOKED.h 4 /
+//!COMPONENTS 2
+//!DESC [bi] vector median Q B->A (pass 1)
+vec4 hook() {
+    vec2 v[9];
+    int n = 0;
+    for (int y = -1; y <= 1; y++) {
+        for (int x = -1; x <= 1; x++) {
+            vec2 o = vec2(float(x), float(y)) * FLOW_Q_BA_pt;
+            v[n++] = FLOW_Q_BA_tex(FLOW_Q_BA_pos + o).xy;
+        }
+    }
+
+    // The vector median and TIE_MARGIN, as in the A->B pass 1 above.
+    const float TIE_MARGIN = 1.0e-4;
+    float best_cost = 1e30;
+    vec2 best = v[4];
+    for (int i = 0; i < 9; i++) {
+        float cost = 0.0;
+        for (int j = 0; j < 9; j++)
+            cost += length(v[i] - v[j]);
+        if (cost < best_cost * (1.0 - TIE_MARGIN)) {
+            best_cost = cost;
+            best = v[i];
+        }
+    }
+
+    return vec4(best, 0.0, 0.0);
+}
+//!HOOK FRAME_MIX
+//!BIND FLOW_Q_BA
+//!SAVE FLOW_Q_BA
+//!WIDTH HOOKED.w 4 /
+//!HEIGHT HOOKED.h 4 /
+//!COMPONENTS 2
+//!DESC [bi] vector median Q B->A (pass 2)
+vec4 hook() {
+    vec2 v[9];
+    int n = 0;
+    for (int y = -1; y <= 1; y++) {
+        for (int x = -1; x <= 1; x++) {
+            vec2 o = vec2(float(x), float(y)) * FLOW_Q_BA_pt;
+            v[n++] = FLOW_Q_BA_tex(FLOW_Q_BA_pos + o).xy;
+        }
+    }
+
+    // As pass 1; a second pass extends the median's reach (see the A->B pass 2 above).
+    const float TIE_MARGIN = 1.0e-4;
+    float best_cost = 1e30;
+    vec2 best = v[4];
+    for (int i = 0; i < 9; i++) {
+        float cost = 0.0;
+        for (int j = 0; j < 9; j++)
+            cost += length(v[i] - v[j]);
+        if (cost < best_cost * (1.0 - TIE_MARGIN)) {
+            best_cost = cost;
+            best = v[i];
+        }
+    }
+
+    return vec4(best, 0.0, 0.0);
+}
+
 //!TEXTURE FLOW_H_AB_CACHE
 //!SIZE 1920 1080
 //!FORMAT rgba32f
@@ -5404,7 +5871,7 @@ vec4 hook() {
     // Off in this shader: fractional flow makes the warp resample bilinearly where an integer half-res flow lands on
     // pixel centres, which costs up to ~0.7 dB on synthetic tests and buys nothing in a shader with no acceleration
     // field. The generated field shaders turn it on: there it makes the acceleration field about 5x more accurate.
-    const int SUBPEL_REFINE = 0;
+    const int SUBPEL_REFINE = 1;
 
     // SUBPEL_FIT = 1, equiangular: an SAD valley is piecewise linear, which the V fit matches and the parabola does
     // not (peak locking). It improved 15 of 18 cases of the acceleration calibration, at a small interpolation cost
@@ -5416,7 +5883,7 @@ vec4 hook() {
     // moves with the block's phase, a quarter-pixel floor locked to the texture at every speed. That bias is the fit
     // of the reference block against itself shifted, computable from one frame; subtracting it makes the fit exact
     // at integer shifts. Off here like SUBPEL_REFINE, for the same reason; the generated field shaders turn both on.
-    const int SUBPEL_SELFREF = 0;
+    const int SUBPEL_SELFREF = 1;
     if (SUBPEL_REFINE != 0) {
         float c0  = sad3x3_h(uv_a, uv_a + best_off);
         vec2  ex  = vec2(LUMA_A_H_pt.x, 0.0);
@@ -5453,6 +5920,127 @@ vec4 hook() {
     }
     vec4 result = vec4(best_off / LUMA_A_H_pt, 0.0, 0.0);
     imageStore(FLOW_H_AB_CACHE, coord, result);
+    return result;
+}
+
+//!TEXTURE FLOW_H_BA_CACHE
+//!SIZE 1920 1080
+//!FORMAT rgba32f
+//!STORAGE
+
+//!HOOK FRAME_MIX
+//!BIND FLOW_H_BA_CACHE
+//!BIND LUMA_A_H
+//!BIND LUMA_B_H
+//!BIND FLOW_Q_BA
+//!SAVE FLOW_H_BA
+//!WIDTH HOOKED.w 2 /
+//!HEIGHT HOOKED.h 2 /
+//!COMPONENTS 2
+//!DESC [bi] refine flow B->A (half res)
+
+// See snap_texel() in the A->B pass above.
+vec2 snap_texel(vec2 uv, vec2 size) {
+    return (floor(uv * size) + 0.5) / size;
+}
+
+// As in the A->B pass with the frames swapped: B against B shifted (SUBPEL_SELFREF), and B against A.
+float sad3x3_h2_self(vec2 uv, vec2 o) {
+    float s = 0.0;
+    for (int y = -1; y <= 1; y++) {
+        for (int x = -1; x <= 1; x++) {
+            vec2 d = vec2(float(x), float(y)) * LUMA_A_H_pt;
+            s += abs(LUMA_B_H_tex(uv + d).r - LUMA_B_H_tex(uv + o + d).r);
+        }
+    }
+    return s;
+}
+float sad3x3_h2(vec2 uv_b, vec2 uv_a) {
+    float s = 0.0;
+    for (int y = -1; y <= 1; y++) {
+        for (int x = -1; x <= 1; x++) {
+            vec2 o = vec2(float(x), float(y)) * LUMA_A_H_pt;
+            s += abs(LUMA_B_H_tex(uv_b + o).r - LUMA_A_H_tex(uv_a + o).r);
+        }
+    }
+    return s;
+}
+
+// No low-contrast gate here either (see the A->B pass): local_contrast_3x3_h2() is not called.
+
+float local_contrast_3x3_h2(vec2 uv_b) {
+    float lo = 1.0, hi = 0.0;
+    for (int y = -1; y <= 1; y++) {
+        for (int x = -1; x <= 1; x++) {
+            float v = LUMA_B_H_tex(uv_b + vec2(float(x), float(y)) * LUMA_A_H_pt).r;
+            lo = min(lo, v);
+            hi = max(hi, v);
+        }
+    }
+    return hi - lo;
+}
+
+vec4 hook() {
+    ivec2 coord = ivec2(LUMA_B_H_pos * LUMA_B_H_size);
+    if (!pair_changed)
+        return imageLoad(FLOW_H_BA_CACHE, coord);
+
+    vec2 uv_b = LUMA_B_H_pos;
+    vec2 base_off = FLOW_Q_BA_tex(snap_texel(uv_b, FLOW_Q_BA_size)).xy * 2.0 * LUMA_A_H_pt;
+
+    // See REFINE_SEARCH_RADIUS/REFINE_REG_LAMBDA in the A->B pass above.
+    const int REFINE_SEARCH_RADIUS = 2;
+    const float REFINE_REG_LAMBDA = 0.05;
+
+    vec2 best_off = base_off;
+    // See TIE_MARGIN in the coarse A->B search above.
+    const float TIE_MARGIN = 1.0e-4;
+    float best_cost = sad3x3_h2(uv_b, uv_b + base_off);
+
+    for (int y = -REFINE_SEARCH_RADIUS; y <= REFINE_SEARCH_RADIUS; y++) {
+        for (int x = -REFINE_SEARCH_RADIUS; x <= REFINE_SEARCH_RADIUS; x++) {
+            if (x == 0 && y == 0)
+                continue;
+            vec2 off = base_off + vec2(float(x), float(y)) * LUMA_A_H_pt;
+            float cost = sad3x3_h2(uv_b, uv_b + off)
+                       + REFINE_REG_LAMBDA * length(vec2(float(x), float(y)));
+            if (cost < best_cost * (1.0 - TIE_MARGIN)) {
+                best_cost = cost;
+                best_off = off;
+            }
+        }
+    }
+
+    // SUB-PIXEL REFINEMENT, SUBPEL_FIT and SUBPEL_SELFREF: as in the A->B pass above.
+    const int SUBPEL_REFINE = 1;
+    const int SUBPEL_FIT = 1;
+    const int SUBPEL_SELFREF = 1;
+    if (SUBPEL_REFINE != 0) {
+        float c0  = sad3x3_h2(uv_b, uv_b + best_off);
+        vec2  ex  = vec2(LUMA_A_H_pt.x, 0.0);
+        vec2  ey  = vec2(0.0, LUMA_A_H_pt.y);
+        float cxm = sad3x3_h2(uv_b, uv_b + best_off - ex);
+        float cxp = sad3x3_h2(uv_b, uv_b + best_off + ex);
+        float cym = sad3x3_h2(uv_b, uv_b + best_off - ey);
+        float cyp = sad3x3_h2(uv_b, uv_b + best_off + ey);
+        // See TWO FITS in the A->B pass above. SUBPEL_FIT: 0 = parabola, 1 = equiangular.
+        float dx = SUBPEL_FIT != 0 ? max(cxm, cxp) - c0 : cxm - 2.0 * c0 + cxp;
+        float dy = SUBPEL_FIT != 0 ? max(cym, cyp) - c0 : cym - 2.0 * c0 + cyp;
+        vec2  sub = vec2(dx > 1.0e-6 ? clamp(0.5 * (cxm - cxp) / dx, -0.5, 0.5) : 0.0,
+                         dy > 1.0e-6 ? clamp(0.5 * (cym - cyp) / dy, -0.5, 0.5) : 0.0);
+        if (SUBPEL_SELFREF != 0) {
+            float sxm = sad3x3_h2_self(uv_b, -ex), sxp = sad3x3_h2_self(uv_b, ex);
+            float sym = sad3x3_h2_self(uv_b, -ey), syp = sad3x3_h2_self(uv_b, ey);
+            float ddx = SUBPEL_FIT != 0 ? max(sxm, sxp) : sxm + sxp;
+            float ddy = SUBPEL_FIT != 0 ? max(sym, syp) : sym + syp;
+            vec2  bias0 = vec2(ddx > 1.0e-6 ? 0.5 * (sxm - sxp) / ddx : 0.0,
+                               ddy > 1.0e-6 ? 0.5 * (sym - syp) / ddy : 0.0);
+            sub = clamp(sub - bias0, -0.5, 0.5);
+        }
+        best_off += sub * LUMA_A_H_pt;
+    }
+    vec4 result = vec4(best_off / LUMA_A_H_pt, 0.0, 0.0);
+    imageStore(FLOW_H_BA_CACHE, coord, result);
     return result;
 }
 
@@ -5650,18 +6238,234 @@ vec4 hook() {
     float denom = VAR_ALPHA * VAR_ALPHA + Ix * Ix + Iy * Iy;
     return vec4(favg - vec2(Ix, Iy) * (rho / denom), 0.0, 0.0);
 }
+//!HOOK FRAME_MIX
+//!BIND FLOW_H_BA
+//!BIND LUMA_B_H
+//!BIND LUMA_A_H
+//!SAVE FLOW_H_BA
+//!WIDTH HOOKED.w 2 /
+//!HEIGHT HOOKED.h 2 /
+//!COMPONENTS 2
+//!DESC [bi] variational H B->A (iter 1)
+const float VAR_ALPHA = 0.3;
+const float VAR_SIGMA_LUMA = 0.08;
+vec4 hook() {
+    vec2 uv = FLOW_H_BA_pos;
+    vec2 f0 = FLOW_H_BA_tex(uv).xy;
+    vec2 pt = LUMA_B_H_pt;
+
+    float cl = LUMA_B_H_tex(uv).r;
+    vec2 acc = vec2(0.0);
+    float wsum = 0.0;
+    for (int y = -1; y <= 1; y++) {
+        for (int x = -1; x <= 1; x++) {
+            if (x == 0 && y == 0) continue;
+            vec2 o = vec2(float(x), float(y)) * pt;
+            float dl = LUMA_B_H_tex(uv + o).r - cl;
+            float ws = (x == 0 || y == 0) ? 1.0 : 0.70710678;
+            float w = ws * exp(-(dl * dl) / (2.0 * VAR_SIGMA_LUMA * VAR_SIGMA_LUMA));
+            vec2 nf = FLOW_H_BA_tex(uv + o).xy;
+            acc += nf * w;
+            wsum += w;
+        }
+    }
+    vec2 favg = wsum > 0.0001 ? acc / wsum : f0;
+
+    vec2 wuv = uv + f0 * pt;
+    float It = LUMA_A_H_tex(wuv).r - LUMA_B_H_tex(uv).r;
+    float Ix = (LUMA_A_H_tex(wuv + vec2(pt.x, 0.0)).r - LUMA_A_H_tex(wuv - vec2(pt.x, 0.0)).r) * 0.5;
+    float Iy = (LUMA_A_H_tex(wuv + vec2(0.0, pt.y)).r - LUMA_A_H_tex(wuv - vec2(0.0, pt.y)).r) * 0.5;
+
+    vec2 g = favg - f0;
+    float rho = Ix * g.x + Iy * g.y + It;
+    float denom = VAR_ALPHA * VAR_ALPHA + Ix * Ix + Iy * Iy;
+    return vec4(favg - vec2(Ix, Iy) * (rho / denom), 0.0, 0.0);
+}
+//!HOOK FRAME_MIX
+//!BIND FLOW_H_BA
+//!BIND LUMA_B_H
+//!BIND LUMA_A_H
+//!SAVE FLOW_H_BA
+//!WIDTH HOOKED.w 2 /
+//!HEIGHT HOOKED.h 2 /
+//!COMPONENTS 2
+//!DESC [bi] variational H B->A (iter 2)
+const float VAR_ALPHA = 0.3;
+const float VAR_SIGMA_LUMA = 0.08;
+vec4 hook() {
+    vec2 uv = FLOW_H_BA_pos;
+    vec2 f0 = FLOW_H_BA_tex(uv).xy;
+    vec2 pt = LUMA_B_H_pt;
+
+    float cl = LUMA_B_H_tex(uv).r;
+    vec2 acc = vec2(0.0);
+    float wsum = 0.0;
+    for (int y = -1; y <= 1; y++) {
+        for (int x = -1; x <= 1; x++) {
+            if (x == 0 && y == 0) continue;
+            vec2 o = vec2(float(x), float(y)) * pt;
+            float dl = LUMA_B_H_tex(uv + o).r - cl;
+            float ws = (x == 0 || y == 0) ? 1.0 : 0.70710678;
+            float w = ws * exp(-(dl * dl) / (2.0 * VAR_SIGMA_LUMA * VAR_SIGMA_LUMA));
+            vec2 nf = FLOW_H_BA_tex(uv + o).xy;
+            acc += nf * w;
+            wsum += w;
+        }
+    }
+    vec2 favg = wsum > 0.0001 ? acc / wsum : f0;
+
+    vec2 wuv = uv + f0 * pt;
+    float It = LUMA_A_H_tex(wuv).r - LUMA_B_H_tex(uv).r;
+    float Ix = (LUMA_A_H_tex(wuv + vec2(pt.x, 0.0)).r - LUMA_A_H_tex(wuv - vec2(pt.x, 0.0)).r) * 0.5;
+    float Iy = (LUMA_A_H_tex(wuv + vec2(0.0, pt.y)).r - LUMA_A_H_tex(wuv - vec2(0.0, pt.y)).r) * 0.5;
+
+    vec2 g = favg - f0;
+    float rho = Ix * g.x + Iy * g.y + It;
+    float denom = VAR_ALPHA * VAR_ALPHA + Ix * Ix + Iy * Iy;
+    return vec4(favg - vec2(Ix, Iy) * (rho / denom), 0.0, 0.0);
+}
+//!HOOK FRAME_MIX
+//!BIND FLOW_H_BA
+//!BIND LUMA_B_H
+//!BIND LUMA_A_H
+//!SAVE FLOW_H_BA
+//!WIDTH HOOKED.w 2 /
+//!HEIGHT HOOKED.h 2 /
+//!COMPONENTS 2
+//!DESC [bi] variational H B->A (iter 3)
+const float VAR_ALPHA = 0.3;
+const float VAR_SIGMA_LUMA = 0.08;
+vec4 hook() {
+    vec2 uv = FLOW_H_BA_pos;
+    vec2 f0 = FLOW_H_BA_tex(uv).xy;
+    vec2 pt = LUMA_B_H_pt;
+
+    float cl = LUMA_B_H_tex(uv).r;
+    vec2 acc = vec2(0.0);
+    float wsum = 0.0;
+    for (int y = -1; y <= 1; y++) {
+        for (int x = -1; x <= 1; x++) {
+            if (x == 0 && y == 0) continue;
+            vec2 o = vec2(float(x), float(y)) * pt;
+            float dl = LUMA_B_H_tex(uv + o).r - cl;
+            float ws = (x == 0 || y == 0) ? 1.0 : 0.70710678;
+            float w = ws * exp(-(dl * dl) / (2.0 * VAR_SIGMA_LUMA * VAR_SIGMA_LUMA));
+            vec2 nf = FLOW_H_BA_tex(uv + o).xy;
+            acc += nf * w;
+            wsum += w;
+        }
+    }
+    vec2 favg = wsum > 0.0001 ? acc / wsum : f0;
+
+    vec2 wuv = uv + f0 * pt;
+    float It = LUMA_A_H_tex(wuv).r - LUMA_B_H_tex(uv).r;
+    float Ix = (LUMA_A_H_tex(wuv + vec2(pt.x, 0.0)).r - LUMA_A_H_tex(wuv - vec2(pt.x, 0.0)).r) * 0.5;
+    float Iy = (LUMA_A_H_tex(wuv + vec2(0.0, pt.y)).r - LUMA_A_H_tex(wuv - vec2(0.0, pt.y)).r) * 0.5;
+
+    vec2 g = favg - f0;
+    float rho = Ix * g.x + Iy * g.y + It;
+    float denom = VAR_ALPHA * VAR_ALPHA + Ix * Ix + Iy * Iy;
+    return vec4(favg - vec2(Ix, Iy) * (rho / denom), 0.0, 0.0);
+}
+//!HOOK FRAME_MIX
+//!BIND FLOW_H_BA
+//!BIND LUMA_B_H
+//!BIND LUMA_A_H
+//!SAVE FLOW_H_BA
+//!WIDTH HOOKED.w 2 /
+//!HEIGHT HOOKED.h 2 /
+//!COMPONENTS 2
+//!DESC [bi] variational H B->A (iter 4)
+const float VAR_ALPHA = 0.3;
+const float VAR_SIGMA_LUMA = 0.08;
+vec4 hook() {
+    vec2 uv = FLOW_H_BA_pos;
+    vec2 f0 = FLOW_H_BA_tex(uv).xy;
+    vec2 pt = LUMA_B_H_pt;
+
+    float cl = LUMA_B_H_tex(uv).r;
+    vec2 acc = vec2(0.0);
+    float wsum = 0.0;
+    for (int y = -1; y <= 1; y++) {
+        for (int x = -1; x <= 1; x++) {
+            if (x == 0 && y == 0) continue;
+            vec2 o = vec2(float(x), float(y)) * pt;
+            float dl = LUMA_B_H_tex(uv + o).r - cl;
+            float ws = (x == 0 || y == 0) ? 1.0 : 0.70710678;
+            float w = ws * exp(-(dl * dl) / (2.0 * VAR_SIGMA_LUMA * VAR_SIGMA_LUMA));
+            vec2 nf = FLOW_H_BA_tex(uv + o).xy;
+            acc += nf * w;
+            wsum += w;
+        }
+    }
+    vec2 favg = wsum > 0.0001 ? acc / wsum : f0;
+
+    vec2 wuv = uv + f0 * pt;
+    float It = LUMA_A_H_tex(wuv).r - LUMA_B_H_tex(uv).r;
+    float Ix = (LUMA_A_H_tex(wuv + vec2(pt.x, 0.0)).r - LUMA_A_H_tex(wuv - vec2(pt.x, 0.0)).r) * 0.5;
+    float Iy = (LUMA_A_H_tex(wuv + vec2(0.0, pt.y)).r - LUMA_A_H_tex(wuv - vec2(0.0, pt.y)).r) * 0.5;
+
+    vec2 g = favg - f0;
+    float rho = Ix * g.x + Iy * g.y + It;
+    float denom = VAR_ALPHA * VAR_ALPHA + Ix * Ix + Iy * Iy;
+    return vec4(favg - vec2(Ix, Iy) * (rho / denom), 0.0, 0.0);
+}
+
+// ---------------------------------------------------------------------
+// Vector median filter on both flow fields: rejects outlier vectors that disagree with their neighbourhood
+// (typical of ambiguous content such as smoke or particles) while keeping real motion boundaries, which a blur
+// would smear.
+// ---------------------------------------------------------------------
+// Pass 1 (both directions, one dispatch) feeds only pass 2, so it keeps no cache: when the pair is unchanged it
+// writes zeros, which pass 2 never reads, and skips the 9 x 9 distance sums.
+//!TEXTURE FLOW_H_BA_M1_ST
+//!SIZE 1920 1080
+//!FORMAT rgba32f
+//!STORAGE
 
 //!HOOK FRAME_MIX
 //!BIND FLOW_H_AB
+//!BIND FLOW_H_BA
+//!BIND FLOW_H_BA_M1_ST
 //!SAVE FLOW_H_AB
 //!WIDTH HOOKED.w 2 /
 //!HEIGHT HOOKED.h 2 /
 //!COMPONENTS 2
-//!DESC [bi] vector median filter on flow A->B (pass 1)
+//!DESC [bi] vector median filter on flow A->B (pass 1) [fused with its B->A twin: one dispatch]
 // B->A pass 1, run inside the A->B pass's dispatch; its result goes to FLOW_H_BA_M1_ST.
+void hook_ba() {
+    if (!pair_changed)
+        { imageStore(FLOW_H_BA_M1_ST, ivec2(gl_FragCoord.xy), vec4(0.0)); return; }
+
+    vec2 v[9];
+    int n = 0;
+    for (int y = -1; y <= 1; y++) {
+        for (int x = -1; x <= 1; x++) {
+            vec2 o = vec2(float(x), float(y)) * FLOW_H_BA_pt;
+            v[n++] = FLOW_H_BA_tex(FLOW_H_BA_pos + o).xy;
+        }
+    }
+
+    // See TIE_MARGIN in the coarse A->B search above.
+    const float TIE_MARGIN = 1.0e-4;
+    float best_cost = 1e30;
+    vec2 best = v[4];
+    for (int i = 0; i < 9; i++) {
+        float cost = 0.0;
+        for (int j = 0; j < 9; j++)
+            cost += length(v[i] - v[j]);
+        if (cost < best_cost * (1.0 - TIE_MARGIN)) {
+            best_cost = cost;
+            best = v[i];
+        }
+    }
+
+    { imageStore(FLOW_H_BA_M1_ST, ivec2(gl_FragCoord.xy), vec4(best, 0.0, 0.0)); return; }
+}
 
 // A->B pass 1, after hook_ba() has run the B->A pass 1; saved to FLOW_H_AB for pass 2.
 vec4 hook() {
+    hook_ba();
     if (!pair_changed)
         return vec4(0.0);
 
@@ -5737,6 +6541,54 @@ vec4 hook() {
 
     vec4 result = vec4(best, 0.0, 0.0);
     imageStore(FLOW_H_AB_MEDIAN_CACHE, coord, result);
+    return result;
+}
+
+//!TEXTURE FLOW_H_BA_MEDIAN_CACHE
+//!SIZE 1920 1080
+//!FORMAT rgba32f
+//!STORAGE
+
+//!HOOK FRAME_MIX
+//!BIND FLOW_H_BA_MEDIAN_CACHE
+//!BIND FLOW_H_BA_M1_ST
+//!BIND FLOW_H_AB
+//!SAVE FLOW_H_BA
+//!WIDTH HOOKED.w 2 /
+//!HEIGHT HOOKED.h 2 /
+//!COMPONENTS 2
+//!DESC [bi] vector median filter on flow B->A (pass 2)
+// B->A pass 2 reads pass 1's B->A result from FLOW_H_BA_M1_ST (the same grid as FLOW_H_AB).
+vec4 hook() {
+    ivec2 coord = ivec2(FLOW_H_AB_pos * FLOW_H_AB_size);
+    if (!pair_changed)
+        return imageLoad(FLOW_H_BA_MEDIAN_CACHE, coord);
+
+    vec2 v[9];
+    int n = 0;
+    for (int y = -1; y <= 1; y++) {
+        for (int x = -1; x <= 1; x++) {
+            vec2 o = vec2(float(x), float(y)) * FLOW_H_AB_pt;
+            v[n++] = imageLoad(FLOW_H_BA_M1_ST, clamp(ivec2(floor((FLOW_H_AB_size) * (FLOW_H_AB_pos + o))), ivec2(0), ivec2(FLOW_H_AB_size) - 1)).xy;
+        }
+    }
+
+    // See TIE_MARGIN in the coarse A->B search above.
+    const float TIE_MARGIN = 1.0e-4;
+    float best_cost = 1e30;
+    vec2 best = v[4];
+    for (int i = 0; i < 9; i++) {
+        float cost = 0.0;
+        for (int j = 0; j < 9; j++)
+            cost += length(v[i] - v[j]);
+        if (cost < best_cost * (1.0 - TIE_MARGIN)) {
+            best_cost = cost;
+            best = v[i];
+        }
+    }
+
+    vec4 result = vec4(best, 0.0, 0.0);
+    imageStore(FLOW_H_BA_MEDIAN_CACHE, coord, result);
     return result;
 }
 
@@ -6099,6 +6951,7 @@ vec4 hook() {
 //!BIND SCENE_RES
 //!BIND NEXT
 //!BIND FLOW_H_AB
+//!BIND FLOW_H_BA
 //!BIND WV_FLOW_F_AB_PICK
 //!BIND SUPPORT
 //!BIND OS_M
@@ -6150,6 +7003,45 @@ vec4 warp_sample_b(vec2 uv) {
 // a cut must also be one the motion does not explain (SCENE_RES).
 const float SCENE_CUT_DIFF = 0.125;
 
+// SYM_WARP: the base warp from both fields. Each field is inverted at the output instant. FLOW_H_AB is defined at
+// frame A's points, so the point at x at time t is the a with a + t * fab(a) = x, found by fixed-point iteration from
+// fab(x) (the vector the plain warp uses); likewise the b with b + (1 - t) * fba(b) = x on frame B's side. Reading
+// fab at x instead, as the plain warp does, takes the vector of whatever was at x in frame A, which near a moving
+// edge is the wrong surface. A side whose iteration does not settle has no point at x; a settled point whose vector
+// round-trips through the other field is visible in both frames and is drawn from both. So where one side finds the
+// background a moving object is about to cover and the other finds the object, the object is drawn.
+vec2 sw_fab(vec2 uv) { return FLOW_H_AB_tex(uv).xy * 2.0 * HOOKED_pt; }
+vec2 sw_fba(vec2 uv) { return FLOW_H_BA_tex(uv).xy * 2.0 * HOOKED_pt; }
+const int SW_ITERS = 3;
+vec4 sym_warp(vec2 x, vec4 plain) {
+    float t = mix_t;
+    // frame A's side: fa is the A->B vector of the point at x
+    vec2 fa = sw_fab(x);
+    for (int i = 0; i < SW_ITERS; i++) fa = sw_fab(x - t * fa);
+    vec2 a = x - t * fa;
+    float res_a = length(t * (sw_fab(a) - fa) * HOOKED_size);              // px off the fixed point
+    float cons_a = length((fa + sw_fba(a + fa)) * HOOKED_size);            // px off the round trip
+    // frame B's side: g is the B->A vector of the point at x
+    vec2 g = sw_fba(x);
+    for (int i = 0; i < SW_ITERS; i++) g = sw_fba(x - (1.0 - t) * g);
+    vec2 b = x - (1.0 - t) * g;
+    float res_b = length((1.0 - t) * (sw_fba(b) - g) * HOOKED_size);
+    float cons_b = length((g + sw_fab(b + g)) * HOOKED_size);
+    // settled (r) and round-tripping (c), softly; the round trip tolerates more on faster motion
+    float r_a = 1.0 - smoothstep(0.5, 1.5, res_a), r_b = 1.0 - smoothstep(0.5, 1.5, res_b);
+    float tol_a = 1.0 + 0.05 * length(fa * HOOKED_size), tol_b = 1.0 + 0.05 * length(g * HOOKED_size);
+    float c_a = 1.0 - smoothstep(tol_a, 2.0 * tol_a + 1.0, cons_a);
+    float c_b = 1.0 - smoothstep(tol_b, 2.0 * tol_b + 1.0, cons_b);
+    vec4 aa = HOOKED_tex(a), ab = NEXT_tex(x + (1.0 - t) * fa);            // A's side: its point in A and in B
+    vec4 bb = NEXT_tex(b), ba = HOOKED_tex(b + g);                         // B's side: its point in B and in A
+    // Both frames along each side whose point round-trips; the plain warp's picture where neither does. A band
+    // shown by one frame only is ONE_SIDED's decision, made over tiles: decided here per pixel, a one-frame draw
+    // turned a field that fails on a fast object into a crisp double image (-0.14 dB on withheld real frames,
+    // against +0.06 dB without it).
+    float two_a = r_a * c_a, two_b = r_b * c_b;
+    float w_p = max(0.0, 1.0 - two_a - two_b);
+    return (two_a * mix(aa, ab, t) + two_b * mix(ba, bb, t) + w_p * plain) / (two_a + two_b + w_p);
+}
 vec4 hook() {
     // Too different to blend: reproduce the cut instead of averaging across
     // it. See the SCENE-CUT GATE note above for why a hard switch is correct
@@ -6172,7 +7064,7 @@ vec4 hook() {
     vec3 sup = SUPPORT_tex(HOOKED_pos).rgb;
     float unwarped = (1.0 - smoothstep(0.50, 0.70, sup.x)) * (1.0 - smoothstep(0.40, 0.40 + 0.15, sup.y))
                    * (1.0 - smoothstep(0.50, 0.50 + 0.5, sup.z));
-    vec4 warped = mix(warped_a, warped_b, mix_t);
+    vec4 warped = sym_warp(HOOKED_pos, mix(warped_a, warped_b, mix_t));
     {   // WARP_VOTE: the winner scored at half resolution, its weight read bilinearly and its vector from
         // the nearest texel, so no in-between vector is ever sampled
         float wv_w = WV_FLOW_F_AB_PICK_tex(HOOKED_pos).z;

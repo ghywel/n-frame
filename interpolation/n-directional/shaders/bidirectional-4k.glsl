@@ -21,8 +21,8 @@
 // =====================================================================
 // GENERATED FILE -- DO NOT EDIT. Made by interpolation/n-directional/generators/generate.py from
 // source/bidirectional.glsl; edit the source and regenerate.
-// Switches on: PRODUCTION WARP_VOTE BRANCH_MEMORY
-// Switches off: FAR_ADOPT ONE_SIDED PROP_SYM SEED_SYM SUBPEL SYM_WARP EDGE_CLAMP
+// Switches on: PRODUCTION WARP_VOTE BRANCH_MEMORY PROP_SYM SEED_SYM SUBPEL EDGE_CLAMP
+// Switches off: FAR_ADOPT ONE_SIDED SYM_WARP
 // The 4K twin before scaling: FAR_ADOPT and ONE_SIDED off.
 // Dead passes pruned: PRUNE=2 (prune_passes.py, fused twins included).
 // =====================================================================
@@ -860,6 +860,11 @@ vec4 hook() {
 //!FORMAT rgba32f
 //!STORAGE
 
+//!TEXTURE FLOW_E_AB_PREV
+//!SIZE 480 270
+//!FORMAT rgba32f
+//!STORAGE
+
 //!HOOK FRAME_MIX
 //!BIND FLOW_E_AB_CACHE
 //!BIND LUMA_A_E
@@ -869,6 +874,7 @@ vec4 hook() {
 //!BIND LUMA_A_S
 //!BIND FLOW_E_BA_CACHE
 //!BIND LUMA_B_S
+//!BIND FLOW_E_AB_PREV
 //!BIND GLOBAL_SHIFT
 //!BIND ALIAS_E_AB_ST
 //!BIND ALIAS_E_M_ST
@@ -1022,6 +1028,9 @@ vec4 hook() {
     // Refine each coarse seed. The temporal seed (c) and prior (tl) count only where the previous pair's vector here
     // round-trips through the previous B->A field to within SEED_RT_MAX.
     vec2 prev_e = imageLoad(FLOW_E_AB_CACHE, coord).xy * LUMA_A_E_pt;
+    // SEED_SYM: keep the previous pair's A->B vector before this pass overwrites it, so the B->A pass checks its
+    // temporal seed against the previous pair's round trip, as this pass does (it reads the previous B->A field).
+    imageStore(FLOW_E_AB_PREV, coord, imageLoad(FLOW_E_AB_CACHE, coord));
     ivec2 rcoord = clamp(ivec2((uv_a + prev_e) * LUMA_A_E_size), ivec2(0), ivec2(LUMA_A_E_size) - 1);
     vec2 prev_rev = imageLoad(FLOW_E_BA_CACHE, rcoord).xy * LUMA_A_E_pt;
     float rt = length((prev_e + prev_rev) / LUMA_A_E_pt);
@@ -1131,6 +1140,7 @@ vec4 hook() {
 //!BIND LUMA_B_S
 //!BIND FLOW_E_AB_CACHE
 //!BIND LUMA_A_S
+//!BIND FLOW_E_AB_PREV
 //!BIND GLOBAL_SHIFT
 //!BIND ALIAS_E_BA_ST
 //!BIND ALIAS_E_M_ST
@@ -1266,7 +1276,7 @@ vec4 hook() {
     // Refine each coarse seed; the temporal seed and prior only where the previous flow round-trips (as in A->B).
     vec2 prev_e = imageLoad(FLOW_E_BA_CACHE, coord).xy * LUMA_A_E_pt;
     ivec2 rcoord = clamp(ivec2((uv_b + prev_e) * LUMA_A_E_size), ivec2(0), ivec2(LUMA_A_E_size) - 1);
-    vec2 prev_rev = imageLoad(FLOW_E_AB_CACHE, rcoord).xy * LUMA_A_E_pt;
+    vec2 prev_rev = imageLoad(FLOW_E_AB_PREV, rcoord).xy * LUMA_A_E_pt;
     float rt = length((prev_e + prev_rev) / LUMA_A_E_pt);
     bool trusted = rt < SEED_RT_MAX && length(prev_e) > 0.0;
     float tl = trusted ? SEED_TEMP_LAMBDA : 0.0;
@@ -1381,18 +1391,28 @@ float prop_conf(vec2 uv) {
         }
     return clamp((hi - lo) / PROP_CONF_FULL, 0.0, 1.0);
 }
+// PROP_SYM: the B->A field lives on frame B's texels, so its confidence is frame B's contrast.
+float prop_conf_b(vec2 uv) {
+    float lo = 1.0, hi = 0.0;
+    for (int y = -2; y <= 2; y++)
+        for (int x = -2; x <= 2; x++) {
+            float l = LUMA_B_E_tex(uv + vec2(float(x), float(y)) * LUMA_B_E_pt).r;
+            lo = min(lo, l); hi = max(hi, l);
+        }
+    return clamp((hi - lo) / PROP_CONF_FULL, 0.0, 1.0);
+}
 
 void hook_ba() {
     vec2 uv = FLOW_E_BA_RAW_pos;
     vec2 own = FLOW_E_BA_RAW_tex(uv).xy;
-    float c_own = prop_conf(uv);
+    float c_own = prop_conf_b(uv);
     vec2 acc = vec2(0.0);
     float wsum = 0.0;
     for (int y = -2; y <= 2; y++)
         for (int x = -2; x <= 2; x++) {
             if (x == 0 && y == 0) continue;
             vec2 o = vec2(float(x), float(y)) * FLOW_E_BA_RAW_pt;
-            float w = prop_conf(uv + o) / (1.0 + 0.5 * float(abs(x) + abs(y)));
+            float w = prop_conf_b(uv + o) / (1.0 + 0.5 * float(abs(x) + abs(y)));
             acc += w * FLOW_E_BA_RAW_tex(uv + o).xy;
             wsum += w;
         }
@@ -1451,19 +1471,29 @@ float prop_conf(vec2 uv) {
         }
     return clamp((hi - lo) / PROP_CONF_FULL, 0.0, 1.0);
 }
+// PROP_SYM: the B->A field lives on frame B's texels, so its confidence is frame B's contrast.
+float prop_conf_b(vec2 uv) {
+    float lo = 1.0, hi = 0.0;
+    for (int y = -2; y <= 2; y++)
+        for (int x = -2; x <= 2; x++) {
+            float l = LUMA_B_E_tex(uv + vec2(float(x), float(y)) * LUMA_B_E_pt).r;
+            lo = min(lo, l); hi = max(hi, l);
+        }
+    return clamp((hi - lo) / PROP_CONF_FULL, 0.0, 1.0);
+}
 
 void hook_ba() {
     vec2 uv = FLOW_E_AB_PROP_pos;
     vec2 own = imageLoad(FLOW_E_BA_PROP_ST1, ivec2(floor((FLOW_E_AB_PROP_size) * (uv)))).xy;
-    float c_own = prop_conf(uv);
+    float c_own = prop_conf_b(uv);
     vec2 acc = vec2(0.0);
     float wsum = 0.0;
     for (int y = -2; y <= 2; y++)
         for (int x = -2; x <= 2; x++) {
             if (x == 0 && y == 0) continue;
             vec2 o = vec2(float(x), float(y)) * FLOW_E_AB_PROP_pt;
-            float w = prop_conf(uv + o) / (1.0 + 0.5 * float(abs(x) + abs(y)));
-            acc += w * imageLoad(FLOW_E_BA_PROP_ST1, ivec2(floor((FLOW_E_AB_PROP_size) * (uv + o)))).xy;
+            float w = prop_conf_b(uv + o) / (1.0 + 0.5 * float(abs(x) + abs(y)));
+            acc += w * imageLoad(FLOW_E_BA_PROP_ST1, clamp(ivec2(floor((FLOW_E_AB_PROP_size) * (uv + o))), ivec2(0), ivec2(FLOW_E_AB_PROP_size) - 1)).xy;
             wsum += w;
         }
     float w_own = PROP_SELF_WEIGHT * c_own * c_own;
@@ -1521,19 +1551,29 @@ float prop_conf(vec2 uv) {
         }
     return clamp((hi - lo) / PROP_CONF_FULL, 0.0, 1.0);
 }
+// PROP_SYM: the B->A field lives on frame B's texels, so its confidence is frame B's contrast.
+float prop_conf_b(vec2 uv) {
+    float lo = 1.0, hi = 0.0;
+    for (int y = -2; y <= 2; y++)
+        for (int x = -2; x <= 2; x++) {
+            float l = LUMA_B_E_tex(uv + vec2(float(x), float(y)) * LUMA_B_E_pt).r;
+            lo = min(lo, l); hi = max(hi, l);
+        }
+    return clamp((hi - lo) / PROP_CONF_FULL, 0.0, 1.0);
+}
 
 void hook_ba() {
     vec2 uv = FLOW_E_AB_PROP_pos;
     vec2 own = imageLoad(FLOW_E_BA_PROP_ST2, ivec2(floor((FLOW_E_AB_PROP_size) * (uv)))).xy;
-    float c_own = prop_conf(uv);
+    float c_own = prop_conf_b(uv);
     vec2 acc = vec2(0.0);
     float wsum = 0.0;
     for (int y = -2; y <= 2; y++)
         for (int x = -2; x <= 2; x++) {
             if (x == 0 && y == 0) continue;
             vec2 o = vec2(float(x), float(y)) * FLOW_E_AB_PROP_pt;
-            float w = prop_conf(uv + o) / (1.0 + 0.5 * float(abs(x) + abs(y)));
-            acc += w * imageLoad(FLOW_E_BA_PROP_ST2, ivec2(floor((FLOW_E_AB_PROP_size) * (uv + o)))).xy;
+            float w = prop_conf_b(uv + o) / (1.0 + 0.5 * float(abs(x) + abs(y)));
+            acc += w * imageLoad(FLOW_E_BA_PROP_ST2, clamp(ivec2(floor((FLOW_E_AB_PROP_size) * (uv + o))), ivec2(0), ivec2(FLOW_E_AB_PROP_size) - 1)).xy;
             wsum += w;
         }
     float w_own = PROP_SELF_WEIGHT * c_own * c_own;
@@ -4662,7 +4702,7 @@ vec4 hook() {
     // Off in this shader: fractional flow makes the warp resample bilinearly where an integer half-res flow lands on
     // pixel centres, which costs up to ~0.7 dB on synthetic tests and buys nothing in a shader with no acceleration
     // field. The generated field shaders turn it on: there it makes the acceleration field about 5x more accurate.
-    const int SUBPEL_REFINE = 0;
+    const int SUBPEL_REFINE = 1;
 
     // SUBPEL_FIT = 1, equiangular: an SAD valley is piecewise linear, which the V fit matches and the parabola does
     // not (peak locking). It improved 15 of 18 cases of the acceleration calibration, at a small interpolation cost
@@ -4674,7 +4714,7 @@ vec4 hook() {
     // moves with the block's phase, a quarter-pixel floor locked to the texture at every speed. That bias is the fit
     // of the reference block against itself shifted, computable from one frame; subtracting it makes the fit exact
     // at integer shifts. Off here like SUBPEL_REFINE, for the same reason; the generated field shaders turn both on.
-    const int SUBPEL_SELFREF = 0;
+    const int SUBPEL_SELFREF = 1;
     if (SUBPEL_REFINE != 0) {
         float c0  = sad3x3_h(uv_a, uv_a + best_off);
         vec2  ex  = vec2(LUMA_A_H_pt.x, 0.0);

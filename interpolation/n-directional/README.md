@@ -8,8 +8,8 @@ the output from the frames warped along that motion.
 
 | file | frames it reads | what it is for |
 |---|---|---|
-| [shaders/bidirectional.glsl](shaders/bidirectional.glsl) | 2 | **The production shader.** What Cadence plays: PRODUCTION, WARP_VOTE, BRANCH_MEMORY, FAR_ADOPT and ONE_SIDED on. |
-| [shaders/bidirectional-4k.glsl](shaders/bidirectional-4k.glsl) | 2 | The same tuned for frames above 1080p: FAR_ADOPT and ONE_SIDED off (with them it misses 48 fps at 4K on an M5), then scaled so every level sees the texel count the shader was tuned on. |
+| [shaders/bidirectional.glsl](shaders/bidirectional.glsl) | 2 | **The production shader.** What Cadence plays. Every switch on. |
+| [shaders/bidirectional-4k.glsl](shaders/bidirectional-4k.glsl) | 2 | The same tuned for frames above 1080p: FAR_ADOPT, ONE_SIDED and SYM_WARP off (each takes it past real time at 4K on an M5; with SYM_WARP it makes 59 fps of 60), then scaled so every level sees the texel count the shader was tuned on. |
 | [shaders/tridirectional.glsl](shaders/tridirectional.glsl) | 3 | Adds the next outer frame and places content on a quadratic trajectory: acceleration. |
 | [shaders/quaddirectional.glsl](shaders/quaddirectional.glsl) | 4 | Four frames: a cubic trajectory (acceleration and jerk). |
 | [shaders/quintdirectional.glsl](shaders/quintdirectional.glsl) | 5 | Five frames: a quartic fit; mostly a motion-field instrument. |
@@ -45,8 +45,9 @@ A fence holds whole statements or whole passes, and every branch of one balances
 | EDGE_CLAMP | the fused B->A twins clamp their neighbour reads at the frame's edge, as their A->B partners' texture reads do | |
 
 The last five are the base's corrections (PROP_SYM, SEED_SYM, EDGE_CLAMP: the two directions computed alike;
-SUBPEL: the field's precision; SYM_WARP: the warp uses both fields). They are off in the production shader until
-real footage says otherwise.
+SUBPEL: the field's precision; SYM_WARP: the warp uses both fields), each confirmed to fix what it targets with
+`evaluation/synthetic/exact.py`, `evaluation/footage/reversal.py` and withheld real frames. With all five, the
+production shader runs at 62 fps where it ran at 70 (1080p, 24 -> 48, an M5).
 
 ## Making the shaders
 

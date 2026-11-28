@@ -32,9 +32,9 @@ switches, in the order they were built up (each needs the ones it names):
     EDGE_CLAMP      a fused B->A twin's neighbour reads clamped at the frame's edge, as its A->B partner's are
 
 THE OUTPUTS.
-    bidirectional.glsl        PRODUCTION's set: the production shader (Cadence plays it)
-    bidirectional-4k.glsl     FAR_ADOPT and ONE_SIDED off, then scale_shader.py x2: it holds 48 fps at 4K on an M5,
-                              where the full set does not
+    bidirectional.glsl        every switch on: the production shader (Cadence plays it)
+    bidirectional-4k.glsl     FAR_ADOPT, ONE_SIDED and SYM_WARP off, then scale_shader.py x2: it holds 60 fps at 4K on
+                              an M5, where the full set does not
     tri-, quad-, quintdirectional.glsl
                               their generators run on the core (every switch off)
 Dead passes are pruned (prune_passes.py, twins included): a pass nothing live reads is not dispatched.
@@ -57,8 +57,8 @@ import prune_passes  # noqa: E402
 SWITCHES = ["PRODUCTION", "WARP_VOTE", "BRANCH_MEMORY", "FAR_ADOPT", "ONE_SIDED", "PROP_SYM", "SEED_SYM", "SUBPEL", "SYM_WARP", "EDGE_CLAMP"]
 NEEDS = {"WARP_VOTE": {"PRODUCTION"}, "BRANCH_MEMORY": {"PRODUCTION"}, "FAR_ADOPT": {"BRANCH_MEMORY"},
          "ONE_SIDED": {"FAR_ADOPT", "WARP_VOTE"}}
-PRODUCTION = {"PRODUCTION", "WARP_VOTE", "BRANCH_MEMORY", "FAR_ADOPT", "ONE_SIDED"}   # what Cadence plays
-PRODUCTION_4K = PRODUCTION - {"FAR_ADOPT", "ONE_SIDED"}
+PRODUCTION = set(SWITCHES)                                       # what Cadence plays
+PRODUCTION_4K = PRODUCTION - {"FAR_ADOPT", "ONE_SIDED", "SYM_WARP"}  # each of the three takes it past real time at 4K
 MULTIFRAME = {"tridirectional": "gen_tridirectional.py", "quaddirectional": "gen_quaddirectional.py",
               "quintdirectional": "gen_quintdirectional.py"}
 CORE_NAME = "core.glsl"    # the core is written here for the multi-frame generators
