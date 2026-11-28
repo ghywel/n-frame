@@ -8,7 +8,7 @@ the output from the frames warped along that motion.
 
 | file | frames it reads | what it is for |
 |---|---|---|
-| [shaders/bidirectional.glsl](shaders/bidirectional.glsl) | 2 | **The production shader.** What Cadence plays. Every switch on. |
+| [shaders/bidirectional.glsl](shaders/bidirectional.glsl) | 2 | **The production shader.** What Cadence plays: PRODUCTION, WARP_VOTE, BRANCH_MEMORY, FAR_ADOPT and ONE_SIDED on. |
 | [shaders/bidirectional-4k.glsl](shaders/bidirectional-4k.glsl) | 2 | The same tuned for frames above 1080p: FAR_ADOPT and ONE_SIDED off (with them it misses 48 fps at 4K on an M5), then scaled so every level sees the texel count the shader was tuned on. |
 | [shaders/tridirectional.glsl](shaders/tridirectional.glsl) | 3 | Adds the next outer frame and places content on a quadratic trajectory: acceleration. |
 | [shaders/quaddirectional.glsl](shaders/quaddirectional.glsl) | 4 | Four frames: a cubic trajectory (acceleration and jerk). |
@@ -38,6 +38,15 @@ A fence holds whole statements or whole passes, and every branch of one balances
 | BRANCH_MEMORY | the previous pair's field offered to the 1/8 level and taken only on a tie: a periodic surface under a pan keeps its true motion | PRODUCTION |
 | FAR_ADOPT | a badly matched quarter texel takes a far or near texel's vector that matches better; on a lattice a tie goes to what most far texels and the previous pair hold: walls of bars and grids stop tearing | BRANCH_MEMORY |
 | ONE_SIDED | the band a moving object covers or uncovers drawn from the one frame that shows it, the frame-A band from the previous pair's field: no halo round a moving head | FAR_ADOPT, WARP_VOTE |
+| PROP_SYM | the B->A propagation weights frame B's contrast (it read frame A's, though the B->A field lives on frame B's texels) | |
+| SEED_SYM | the B->A temporal seed is trusted by the previous pair's round trip, as the A->B seed is (it read the current pair's A->B field) | |
+| SUBPEL | sub-pixel refinement at half resolution: without it the final field moves in whole half-res texels (2 px) | |
+| SYM_WARP | the warp from both fields, each inverted at the output instant (the point actually at the pixel at that instant, not the vector of whatever was there in frame A), drawn from both frames where the point round-trips | |
+| EDGE_CLAMP | the fused B->A twins clamp their neighbour reads at the frame's edge, as their A->B partners' texture reads do | |
+
+The last five are the base's corrections (PROP_SYM, SEED_SYM, EDGE_CLAMP: the two directions computed alike;
+SUBPEL: the field's precision; SYM_WARP: the warp uses both fields). They are off in the production shader until
+real footage says otherwise.
 
 ## Making the shaders
 

@@ -24,9 +24,15 @@ switches, in the order they were built up (each needs the ones it names):
     BRANCH_MEMORY   the previous pair's field offered to the 1/8 level                (needs PRODUCTION)
     FAR_ADOPT       a badly matched texel takes a far one's vector; lattice ties      (needs BRANCH_MEMORY)
     ONE_SIDED       what a moving object covers or uncovers drawn from one frame      (needs FAR_ADOPT, WARP_VOTE)
+    PROP_SYM        the B->A propagation weighted by frame B's contrast, not frame A's
+    SEED_SYM        the B->A temporal seed trusted by the previous pair's round trip, as A->B's is
+    SUBPEL          sub-pixel refinement at half resolution (equiangular fit, its self-reference bias removed)
+    SYM_WARP        the final warp from both fields, each inverted at the output instant, drawn from both frames
+                    where the point round-trips
+    EDGE_CLAMP      a fused B->A twin's neighbour reads clamped at the frame's edge, as its A->B partner's are
 
 THE OUTPUTS.
-    bidirectional.glsl        every switch on: the production shader (Cadence plays it)
+    bidirectional.glsl        PRODUCTION's set: the production shader (Cadence plays it)
     bidirectional-4k.glsl     FAR_ADOPT and ONE_SIDED off, then scale_shader.py x2: it holds 48 fps at 4K on an M5,
                               where the full set does not
     tri-, quad-, quintdirectional.glsl
@@ -48,10 +54,10 @@ OUT = ROOT / "shaders"
 sys.path.insert(0, str(HERE))
 import prune_passes  # noqa: E402
 
-SWITCHES = ["PRODUCTION", "WARP_VOTE", "BRANCH_MEMORY", "FAR_ADOPT", "ONE_SIDED"]
+SWITCHES = ["PRODUCTION", "WARP_VOTE", "BRANCH_MEMORY", "FAR_ADOPT", "ONE_SIDED", "PROP_SYM", "SEED_SYM", "SUBPEL", "SYM_WARP", "EDGE_CLAMP"]
 NEEDS = {"WARP_VOTE": {"PRODUCTION"}, "BRANCH_MEMORY": {"PRODUCTION"}, "FAR_ADOPT": {"BRANCH_MEMORY"},
          "ONE_SIDED": {"FAR_ADOPT", "WARP_VOTE"}}
-PRODUCTION = set(SWITCHES)
+PRODUCTION = {"PRODUCTION", "WARP_VOTE", "BRANCH_MEMORY", "FAR_ADOPT", "ONE_SIDED"}   # what Cadence plays
 PRODUCTION_4K = PRODUCTION - {"FAR_ADOPT", "ONE_SIDED"}
 MULTIFRAME = {"tridirectional": "gen_tridirectional.py", "quaddirectional": "gen_quaddirectional.py",
               "quintdirectional": "gen_quintdirectional.py"}

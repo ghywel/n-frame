@@ -33,7 +33,9 @@ head2 "2. every switch combination renders and compiles here"
   || "$FFMPEG" -v error -y -f lavfi -i "testsrc2=size=640x360:rate=24,format=yuv420p" -frames:v 12 -c:v ffv1 "$W/src.mkv"
 for sw in "" PRODUCTION PRODUCTION,WARP_VOTE PRODUCTION,BRANCH_MEMORY PRODUCTION,WARP_VOTE,BRANCH_MEMORY \
           PRODUCTION,BRANCH_MEMORY,FAR_ADOPT PRODUCTION,WARP_VOTE,BRANCH_MEMORY,FAR_ADOPT \
-          PRODUCTION,WARP_VOTE,BRANCH_MEMORY,FAR_ADOPT,ONE_SIDED; do
+          PRODUCTION,WARP_VOTE,BRANCH_MEMORY,FAR_ADOPT,ONE_SIDED \
+          PROP_SYM,SEED_SYM,SUBPEL,SYM_WARP,EDGE_CLAMP \
+          PRODUCTION,WARP_VOTE,BRANCH_MEMORY,FAR_ADOPT,ONE_SIDED,PROP_SYM,SEED_SYM,SUBPEL,SYM_WARP,EDGE_CLAMP; do
   "$PY" "$ND/generators/generate.py" --switches "$sw" --out "$W/sw.glsl" >/dev/null
   if "$FFMPEG" -nostdin -v warning -init_hw_device vulkan=vk -filter_hw_device vk -i "$W/src.mkv" \
        -vf "libplacebo=fps=48:frame_mixer=custom_n:custom_shader_path=$W/sw.glsl" -f null - 2>"$W/sw.err" \

@@ -22,7 +22,7 @@
 // GENERATED FILE -- DO NOT EDIT. Made by interpolation/n-directional/generators/generate.py from
 // source/bidirectional.glsl; edit the source and regenerate.
 // Switches on: PRODUCTION WARP_VOTE BRANCH_MEMORY
-// Switches off: FAR_ADOPT ONE_SIDED
+// Switches off: FAR_ADOPT ONE_SIDED PROP_SYM SEED_SYM SUBPEL SYM_WARP EDGE_CLAMP
 // The 4K twin before scaling: FAR_ADOPT and ONE_SIDED off.
 // Dead passes pruned: PRUNE=2 (prune_passes.py, fused twins included).
 // =====================================================================

@@ -2,7 +2,7 @@
 // GENERATED FILE -- DO NOT EDIT. Made by interpolation/n-directional/generators/generate.py from
 // source/bidirectional.glsl; edit the source and regenerate.
 // Switches on: PRODUCTION WARP_VOTE BRANCH_MEMORY FAR_ADOPT ONE_SIDED
-// Switches off: (none)
+// Switches off: PROP_SYM SEED_SYM SUBPEL SYM_WARP EDGE_CLAMP
 // The production shader.
 // Dead passes pruned: PRUNE=2 (prune_passes.py, fused twins included).
 // =====================================================================
