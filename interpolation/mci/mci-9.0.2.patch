@@ -1,0 +1,983 @@
+--- a/configure
++++ b/configure
+@@ -4216,7 +4216,7 @@
+ movie_filter_deps="avcodec avformat"
+ mpdecimate_filter_deps="gpl"
+ mpdecimate_filter_select="pixelutils"
+-minterpolate_filter_select="scene_sad"
++minterpolate_filter_select="scene_sad pixelutils"
+ mptestsrc_filter_deps="gpl"
+ msad_filter_select="scene_sad"
+ negate_filter_deps="lut_filter"
+--- a/libavfilter/vf_minterpolate.c
++++ b/libavfilter/vf_minterpolate.c
+@@ -19,6 +19,10 @@
+  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+  */
+ 
++#include <inttypes.h>
++#include <sched.h>
++#include <stdatomic.h>
++#include "libavutil/time.h"
+ #include "motion_estimation.h"
+ #include "libavcodec/mathops.h"
+ #include "libavutil/common.h"
+@@ -173,6 +177,10 @@
+     int mb_size;
+     int search_param;
+     int vsbmc;
++    int mci_accel;
++    int mci_profile;
++    int64_t profile_me_us, profile_overlap_us, profile_output_us;
++    int profile_pairs, profile_draws;
+ 
+     Frame frames[NB_FRAMES];
+     Cluster clusters[NB_CLUSTERS];
+@@ -180,6 +188,12 @@
+     PixelMVS *pixel_mvs;
+     PixelWeights *pixel_weights;
+     PixelRefs *pixel_refs;
++    uint32_t *fused_acc;        ///< mci_accel 16: weighted luma sum per pixel
++    uint16_t *fused_wsum;       ///< ... its overlap-weight sum
++    uint8_t *fused_cnt;         ///< ... its accepted pairs
++    uint32_t *fused_cacc[2];    ///< ... weighted chroma sums, per chroma sample
++    uint16_t *fused_cwsum;      ///< ... the owning luma pixel's weight sum, per chroma sample
++    atomic_int *wave_done;      ///< mci_accel 32: blocks finished per search row
+     int (*mv_table[3])[2][2];
+     int64_t out_pts;
+     int b_width, b_height, b_count;
+@@ -196,6 +210,15 @@
+     int log2_chroma_h;
+     int nb_planes;
+ } MIContext;
++
++/* The fused renderer implements gray and three-plane YUV, not alpha.
++ * Use exactly the same predicate for allocation and execution: a fallback must
++ * have the original contribution lists available before it renders. */
++static int mci_fused_enabled(const MIContext *mi_ctx)
++{
++    return mi_ctx->me_mode == ME_MODE_BIDIR && (mi_ctx->mci_accel & 16) &&
++           (mi_ctx->nb_planes == 1 || mi_ctx->nb_planes == 3);
++}
+ 
+ #define OFFSET(x) offsetof(MIContext, x)
+ #define FLAGS AV_OPT_FLAG_VIDEO_PARAM|AV_OPT_FLAG_FILTERING_PARAM
+@@ -225,7 +248,9 @@
+         CONST("umh",    "uneven multi-hexagon search",          AV_ME_METHOD_UMH,       "me"),
+     { "mb_size", "macroblock size", OFFSET(mb_size), AV_OPT_TYPE_INT, {.i64 = 16}, 4, 16, FLAGS },
+     { "search_param", "search parameter", OFFSET(search_param), AV_OPT_TYPE_INT, {.i64 = 32}, 4, INT_MAX, FLAGS },
++    { "mci_profile", "report bidir stage wall times", OFFSET(mci_profile), AV_OPT_TYPE_BOOL, {.i64 = 0}, 0, 1, FLAGS },
+     { "vsbmc", "variable-size block motion compensation", OFFSET(vsbmc), AV_OPT_TYPE_INT, {.i64 = 0}, 0, 1, FLAGS },
++    { "mci_accel", "experimental acceleration bits: 1 SIMD SAD, 2 direction jobs, 4 row jobs, 8 last chroma, 16 fused overlap sums (bidir), 32 wavefront search (bidir epzs)", OFFSET(mci_accel), AV_OPT_TYPE_INT, {.i64 = 0}, 0, 63, FLAGS },
+     { "scd", "scene change detection method", OFFSET(scd_method), AV_OPT_TYPE_INT, {.i64 = SCD_METHOD_FDIFF}, SCD_METHOD_NONE, SCD_METHOD_FDIFF, FLAGS, .unit = "scene" },
+         CONST("none",   "disable detection",                    SCD_METHOD_NONE,        "scene"),
+         CONST("fdiff",  "frame difference",                     SCD_METHOD_FDIFF,       "scene"),
+@@ -251,7 +276,8 @@
+ {
+     uint8_t *data_cur = me_ctx->data_cur;
+     uint8_t *data_next = me_ctx->data_ref;
+-    int linesize = me_ctx->linesize;
++    int linesize_cur  = me_ctx->linesize_cur;
++    int linesize_next = me_ctx->linesize_ref;
+     int mv_x1 = x_mv - x;
+     int mv_y1 = y_mv - y;
+     int mv_x, mv_y, i, j;
+@@ -262,12 +288,12 @@
+     mv_x = av_clip(x_mv - x, -FFMIN(x - me_ctx->x_min, me_ctx->x_max - x), FFMIN(x - me_ctx->x_min, me_ctx->x_max - x));
+     mv_y = av_clip(y_mv - y, -FFMIN(y - me_ctx->y_min, me_ctx->y_max - y), FFMIN(y - me_ctx->y_min, me_ctx->y_max - y));
+ 
+-    data_cur += (y + mv_y) * linesize;
+-    data_next += (y - mv_y) * linesize;
++    data_cur += (y + mv_y) * linesize_cur;
++    data_next += (y - mv_y) * linesize_next;
+ 
+     for (j = 0; j < me_ctx->mb_size; j++)
+         for (i = 0; i < me_ctx->mb_size; i++)
+-            sbad += FFABS(data_cur[x + mv_x + i + j * linesize] - data_next[x - mv_x + i + j * linesize]);
++            sbad += FFABS(data_cur[x + mv_x + i + j * linesize_cur] - data_next[x - mv_x + i + j * linesize_next]);
+ 
+     return sbad + (FFABS(mv_x1 - me_ctx->pred_x) + FFABS(mv_y1 - me_ctx->pred_y)) * COST_PRED_SCALE;
+ }
+@@ -276,7 +302,8 @@
+ {
+     uint8_t *data_cur = me_ctx->data_cur;
+     uint8_t *data_next = me_ctx->data_ref;
+-    int linesize = me_ctx->linesize;
++    int linesize_cur  = me_ctx->linesize_cur;
++    int linesize_next = me_ctx->linesize_ref;
+     int x_min = me_ctx->x_min + me_ctx->mb_size / 2;
+     int x_max = me_ctx->x_max - me_ctx->mb_size / 2;
+     int y_min = me_ctx->y_min + me_ctx->mb_size / 2;
+@@ -293,7 +320,7 @@
+ 
+     for (j = -me_ctx->mb_size / 2; j < me_ctx->mb_size * 3 / 2; j++)
+         for (i = -me_ctx->mb_size / 2; i < me_ctx->mb_size * 3 / 2; i++)
+-            sbad += FFABS(data_cur[x + mv_x + i + (y + mv_y + j) * linesize] - data_next[x - mv_x + i + (y - mv_y + j) * linesize]);
++            sbad += FFABS(data_cur[x + mv_x + i + (y + mv_y + j) * linesize_cur] - data_next[x - mv_x + i + (y - mv_y + j) * linesize_next]);
+ 
+     return sbad + (FFABS(mv_x1 - me_ctx->pred_x) + FFABS(mv_y1 - me_ctx->pred_y)) * COST_PRED_SCALE;
+ }
+@@ -302,7 +329,8 @@
+ {
+     uint8_t *data_ref = me_ctx->data_ref;
+     uint8_t *data_cur = me_ctx->data_cur;
+-    int linesize = me_ctx->linesize;
++    int linesize_ref = me_ctx->linesize_ref;
++    int linesize_cur = me_ctx->linesize_cur;
+     int x_min = me_ctx->x_min + me_ctx->mb_size / 2;
+     int x_max = me_ctx->x_max - me_ctx->mb_size / 2;
+     int y_min = me_ctx->y_min + me_ctx->mb_size / 2;
+@@ -319,7 +347,35 @@
+ 
+     for (j = -me_ctx->mb_size / 2; j < me_ctx->mb_size * 3 / 2; j++)
+         for (i = -me_ctx->mb_size / 2; i < me_ctx->mb_size * 3 / 2; i++)
+-            sad += FFABS(data_ref[x_mv + i + (y_mv + j) * linesize] - data_cur[x + i + (y + j) * linesize]);
++            sad += FFABS(data_ref[x_mv + i + (y_mv + j) * linesize_ref] - data_cur[x + i + (y + j) * linesize_cur]);
++
++    return sad + (FFABS(mv_x - me_ctx->pred_x) + FFABS(mv_y - me_ctx->pred_y)) * COST_PRED_SCALE;
++}
++
++static uint64_t get_sad_ob_simd(AVMotionEstContext *me_ctx, int x, int y, int x_mv, int y_mv)
++{
++    uint8_t *data_ref = me_ctx->data_ref;
++    uint8_t *data_cur = me_ctx->data_cur;
++    int linesize_ref = me_ctx->linesize_ref;
++    int linesize_cur = me_ctx->linesize_cur;
++    int x_min = me_ctx->x_min + me_ctx->mb_size / 2;
++    int x_max = me_ctx->x_max - me_ctx->mb_size / 2;
++    int y_min = me_ctx->y_min + me_ctx->mb_size / 2;
++    int y_max = me_ctx->y_max - me_ctx->mb_size / 2;
++    int mv_x = x_mv - x;
++    int mv_y = y_mv - y;
++    uint64_t sad = 0;
++
++    x = av_clip(x, x_min, x_max);
++    y = av_clip(y, y_min, y_max);
++    x_mv = av_clip(x_mv, x_min, x_max);
++    y_mv = av_clip(y_mv, y_min, y_max);
++
++    /* Keep the original clipped windows and the pre-clip displacement penalty. */
++    sad = me_ctx->mc_sad(data_cur + x - me_ctx->mb_size / 2 +
++                        (y - me_ctx->mb_size / 2) * linesize_cur, linesize_cur,
++                        data_ref + x_mv - me_ctx->mb_size / 2 +
++                        (y_mv - me_ctx->mb_size / 2) * linesize_ref, linesize_ref);
+ 
+     return sad + (FFABS(mv_x - me_ctx->pred_x) + FFABS(mv_y - me_ctx->pred_y)) * COST_PRED_SCALE;
+ }
+@@ -363,22 +419,50 @@
+                            width, height, 0, (mi_ctx->b_width - 1) << mi_ctx->log2_mb_size,
+                            0, (mi_ctx->b_height - 1) << mi_ctx->log2_mb_size);
+ 
+-        if (mi_ctx->me_mode == ME_MODE_BIDIR)
++        if (mi_ctx->me_mode == ME_MODE_BIDIR) {
+             me_ctx->get_cost = &get_sad_ob;
+-        else if (mi_ctx->me_mode == ME_MODE_BILAT)
++            if (mi_ctx->mci_accel & 1) {
++                me_ctx->mc_sad = av_pixelutils_get_sad_fn(mi_ctx->log2_mb_size + 1,
++                                                        mi_ctx->log2_mb_size + 1,
++                                                        0, inlink->dst);
++                if (!me_ctx->mc_sad)
++                    return AVERROR(EINVAL);
++                me_ctx->get_cost = &get_sad_ob_simd;
++            }
++        } else if (mi_ctx->me_mode == ME_MODE_BILAT)
+             me_ctx->get_cost = &get_sbad_ob;
+ 
++        if (mci_fused_enabled(mi_ctx)) {
++            /* the fused stage keeps sums, not lists: 7 bytes a pixel and the chroma sums */
++            const int cwidth  = AV_CEIL_RSHIFT(width,  mi_ctx->log2_chroma_w);
++            const int cheight = AV_CEIL_RSHIFT(height, mi_ctx->log2_chroma_h);
++            mi_ctx->fused_acc     = av_calloc(width * height, sizeof(*mi_ctx->fused_acc));
++            mi_ctx->fused_wsum    = av_calloc(width * height, sizeof(*mi_ctx->fused_wsum));
++            mi_ctx->fused_cnt     = av_calloc(width * height, sizeof(*mi_ctx->fused_cnt));
++            mi_ctx->fused_cacc[0] = av_calloc(cwidth * cheight, sizeof(*mi_ctx->fused_cacc[0]));
++            mi_ctx->fused_cacc[1] = av_calloc(cwidth * cheight, sizeof(*mi_ctx->fused_cacc[1]));
++            mi_ctx->fused_cwsum   = av_calloc(cwidth * cheight, sizeof(*mi_ctx->fused_cwsum));
++            if (!mi_ctx->fused_acc || !mi_ctx->fused_wsum || !mi_ctx->fused_cnt ||
++                !mi_ctx->fused_cacc[0] || !mi_ctx->fused_cacc[1] || !mi_ctx->fused_cwsum)
++                return AVERROR(ENOMEM);
++        } else {
+         mi_ctx->pixel_mvs     = av_calloc(width * height, sizeof(*mi_ctx->pixel_mvs));
+         mi_ctx->pixel_weights = av_calloc(width * height, sizeof(*mi_ctx->pixel_weights));
+         mi_ctx->pixel_refs    = av_calloc(width * height, sizeof(*mi_ctx->pixel_refs));
+         if (!mi_ctx->pixel_mvs || !mi_ctx->pixel_weights || !mi_ctx->pixel_refs)
+             return AVERROR(ENOMEM);
++        }
+ 
+         if (mi_ctx->me_mode == ME_MODE_BILAT)
+             if (!FF_ALLOCZ_TYPED_ARRAY(mi_ctx->int_blocks, mi_ctx->b_count))
+                 return AVERROR(ENOMEM);
+ 
+         if (mi_ctx->me_method == AV_ME_METHOD_EPZS) {
++            if (mi_ctx->mci_accel & 32) {
++                mi_ctx->wave_done = av_calloc(2 * mi_ctx->b_height, sizeof(*mi_ctx->wave_done));
++                if (!mi_ctx->wave_done)
++                    return AVERROR(ENOMEM);
++            }
+             for (i = 0; i < 3; i++) {
+                 mi_ctx->mv_table[i] = av_calloc(mi_ctx->b_count, sizeof(*mi_ctx->mv_table[0]));
+                 if (!mi_ctx->mv_table[i])
+@@ -414,9 +498,9 @@
+         preds.nb++;\
+     } while(0)
+ 
+-static void search_mv(MIContext *mi_ctx, Block *blocks, int mb_x, int mb_y, int dir)
+-{
+-    AVMotionEstContext *me_ctx = &mi_ctx->me_ctx;
++static void search_mv_context(MIContext *mi_ctx, AVMotionEstContext *me_ctx,
++                              Block *blocks, int mb_x, int mb_y, int dir)
++{
+     AVMotionEstPredictor *preds = me_ctx->preds;
+     Block *block = &blocks[mb_x + mb_y * mi_ctx->b_width];
+ 
+@@ -556,6 +640,99 @@
+     block->mvs[dir][1] = mv[1] - y_mb;
+ }
+ 
++static void search_mv(MIContext *mi_ctx, Block *blocks, int mb_x, int mb_y, int dir)
++{
++    search_mv_context(mi_ctx, &mi_ctx->me_ctx, blocks, mb_x, mb_y, dir);
++}
++
++typedef struct MCDirectionData {
++    AVMotionEstContext me[2];
++} MCDirectionData;
++
++static int search_direction_jobs(AVFilterContext *ctx, void *arg, int jobnr, int nb_jobs)
++{
++    MIContext *mi_ctx = ctx->priv;
++    MCDirectionData *td = arg;
++    int dir, mb_x, mb_y;
++
++    /* nb_jobs=1 still searches both directions, with separate scratch state. */
++    for (dir = jobnr; dir < 2; dir += nb_jobs) {
++        AVMotionEstContext *me_ctx = &td->me[dir];
++        me_ctx->linesize_cur = mi_ctx->frames[2].avf->linesize[0];
++        me_ctx->linesize_ref = mi_ctx->frames[dir ? 3 : 1].avf->linesize[0];
++        me_ctx->data_cur = mi_ctx->frames[2].avf->data[0];
++        me_ctx->data_ref = mi_ctx->frames[dir ? 3 : 1].avf->data[0];
++
++        /* EPZS current-frame left/top/top-right predictors require this order. */
++        for (mb_y = 0; mb_y < mi_ctx->b_height; mb_y++)
++            for (mb_x = 0; mb_x < mi_ctx->b_width; mb_x++)
++                search_mv_context(mi_ctx, me_ctx, mi_ctx->frames[2].blocks,
++                                  mb_x, mb_y, dir);
++    }
++    return 0;
++}
++
++/* ---- mci_accel bit 32: the bidirectional EPZS search as a wavefront (n-frame tests/probes/mci_fused/PLAN.md) ----
++ * Of the pair being searched, a block reads only three vectors: its left, top and top-right neighbours'
++ * (mv_table[0]); the other predictors come from earlier pairs' tables, which nothing writes meanwhile. So block x of
++ * row y may be searched once row y-1 has finished block x+1. Rows are claimed in order, per direction; each job has
++ * its own scratch context; progress is published and awaited a chunk of blocks at a time. Every block reads the values it reads in the serial order, so every vector is the same. */
++#define MCI_WAVE_CHUNK 8   /* blocks searched between two looks at the row above (a block is a few hundred ns) */
++#define MCI_WAVE_LAG   1   /* blocks of the row above needed beyond a chunk's last block: its top-right */
++
++typedef struct MCWaveData {
++    AVMotionEstContext base;    ///< the context as the pair begins
++    AVMotionEstContext last;    ///< the context as the serial order leaves it: after direction 1's last block
++    atomic_int next_row[2];     ///< the next unclaimed row of each direction
++    atomic_int *done;           ///< blocks finished in each row, [direction * b_height + row]
++} MCWaveData;
++
++static int search_wave_jobs(AVFilterContext *ctx, void *arg, int jobnr, int nb_jobs)
++{
++    MIContext *mi_ctx = ctx->priv;
++    MCWaveData *td = arg;
++    AVMotionEstContext me = td->base;
++    const int bw = mi_ctx->b_width, bh = mi_ctx->b_height;
++    int pass, mb_x;
++
++    for (pass = 0; pass < 2; pass++) {
++        const int dir = (jobnr + pass) & 1;   /* jobs start on alternate directions; one job does 0 then 1 */
++
++        me.linesize_cur = mi_ctx->frames[2].avf->linesize[0];
++        me.linesize_ref = mi_ctx->frames[dir ? 3 : 1].avf->linesize[0];
++        me.data_cur = mi_ctx->frames[2].avf->data[0];
++        me.data_ref = mi_ctx->frames[dir ? 3 : 1].avf->data[0];
++
++        for (;;) {
++            const int mb_y = atomic_fetch_add(&td->next_row[dir], 1);
++            atomic_int *mine, *above;
++
++            if (mb_y >= bh)
++                break;
++            mine  = &td->done[dir * bh + mb_y];
++            above = mb_y ? mine - 1 : NULL;
++            for (mb_x = 0; mb_x < bw; mb_x++) {
++                if (above && !(mb_x % MCI_WAVE_CHUNK)) {
++                    const int need = FFMIN(mb_x + MCI_WAVE_CHUNK + MCI_WAVE_LAG, bw);
++                    int spins = 0;
++                    while (atomic_load(above) < need) {
++                        if (spins < 256)
++                            spins++;
++                        else
++                            sched_yield();
++                    }
++                }
++                search_mv_context(mi_ctx, &me, mi_ctx->frames[2].blocks, mb_x, mb_y, dir);
++                if (!((mb_x + 1) % MCI_WAVE_CHUNK) || mb_x == bw - 1)
++                    atomic_store(mine, mb_x + 1);
++            }
++            if (dir == 1 && mb_y == bh - 1)
++                td->last = me;
++        }
++    }
++    return 0;
++}
++
+ static void bilateral_me(MIContext *mi_ctx)
+ {
+     Block *block;
+@@ -750,19 +927,43 @@
+         }
+ 
+         if (mi_ctx->me_mode == ME_MODE_BIDIR) {
++            int64_t profile_start = mi_ctx->mci_profile ? av_gettime_relative() : 0;
+ 
+             if (mi_ctx->frames[1].avf) {
+-                for (dir = 0; dir < 2; dir++) {
+-                    mi_ctx->me_ctx.linesize = mi_ctx->frames[2].avf->linesize[0];
+-                    mi_ctx->me_ctx.data_cur = mi_ctx->frames[2].avf->data[0];
+-                    mi_ctx->me_ctx.data_ref = mi_ctx->frames[dir ? 3 : 1].avf->data[0];
+-
+-                    for (mb_y = 0; mb_y < mi_ctx->b_height; mb_y++)
+-                        for (mb_x = 0; mb_x < mi_ctx->b_width; mb_x++)
+-                            search_mv(mi_ctx, mi_ctx->frames[2].blocks, mb_x, mb_y, dir);
+-                }
+-            }
+-
++                if ((mi_ctx->mci_accel & 32) && mi_ctx->me_method == AV_ME_METHOD_EPZS) {
++                    MCWaveData td = { .base = mi_ctx->me_ctx, .last = mi_ctx->me_ctx, .done = mi_ctx->wave_done };
++                    int i;
++                    atomic_init(&td.next_row[0], 0);
++                    atomic_init(&td.next_row[1], 0);
++                    for (i = 0; i < 2 * mi_ctx->b_height; i++)
++                        atomic_store(&td.done[i], 0);
++                    ff_filter_execute(ctx, search_wave_jobs, &td, NULL,
++                                      FFMIN(2 * mi_ctx->b_height, ff_filter_get_nb_threads(ctx)));
++                    mi_ctx->me_ctx = td.last;
++                } else if ((mi_ctx->mci_accel & 2) && mi_ctx->me_method == AV_ME_METHOD_EPZS) {
++                    MCDirectionData td = { .me = { mi_ctx->me_ctx, mi_ctx->me_ctx } };
++                    ff_filter_execute(ctx, search_direction_jobs, &td, NULL,
++                                      FFMIN(2, ff_filter_get_nb_threads(ctx)));
++                    /* Preserve the original post-direction-1 context as well. */
++                    mi_ctx->me_ctx = td.me[1];
++                } else {
++                    for (dir = 0; dir < 2; dir++) {
++                        mi_ctx->me_ctx.linesize_cur = mi_ctx->frames[2].avf->linesize[0];
++                        mi_ctx->me_ctx.linesize_ref = mi_ctx->frames[dir ? 3 : 1].avf->linesize[0];
++                        mi_ctx->me_ctx.data_cur = mi_ctx->frames[2].avf->data[0];
++                        mi_ctx->me_ctx.data_ref = mi_ctx->frames[dir ? 3 : 1].avf->data[0];
++
++                        for (mb_y = 0; mb_y < mi_ctx->b_height; mb_y++)
++                            for (mb_x = 0; mb_x < mi_ctx->b_width; mb_x++)
++                                search_mv(mi_ctx, mi_ctx->frames[2].blocks, mb_x, mb_y, dir);
++                    }
++                }
++            }
++
++            if (mi_ctx->mci_profile && mi_ctx->frames[1].avf) {
++                mi_ctx->profile_me_us += av_gettime_relative() - profile_start;
++                mi_ctx->profile_pairs++;
++            }
+         } else if (mi_ctx->me_mode == ME_MODE_BILAT) {
+             Block *block;
+             int i, ret;
+@@ -770,7 +971,8 @@
+             if (!mi_ctx->frames[0].avf)
+                 return 0;
+ 
+-            mi_ctx->me_ctx.linesize = mi_ctx->frames[0].avf->linesize[0];
++            mi_ctx->me_ctx.linesize_cur = mi_ctx->frames[1].avf->linesize[0];
++            mi_ctx->me_ctx.linesize_ref = mi_ctx->frames[2].avf->linesize[0];
+             mi_ctx->me_ctx.data_cur = mi_ctx->frames[1].avf->data[0];
+             mi_ctx->me_ctx.data_ref = mi_ctx->frames[2].avf->data[0];
+ 
+@@ -966,6 +1168,337 @@
+     }
+ }
+ 
++static void set_frame_data_rows(MIContext *mi_ctx, int alpha, AVFrame *avf_out,
++                                int first_row, int end_row, int last_chroma)
++{
++    int x, y, plane;
++
++    for (plane = 0; plane < mi_ctx->nb_planes; plane++) {
++        int width = avf_out->width;
++        int height = avf_out->height;
++        int chroma = plane == 1 || plane == 2;
++
++        for (y = first_row; y < end_row; y++)
++            for (x = 0; x < width; x++) {
++                int x_mv, y_mv;
++                int weight_sum = 0;
++                int i, val = 0;
++                PixelMVS *pixel_mvs = &mi_ctx->pixel_mvs[x + y * width];
++                PixelWeights *pixel_weights = &mi_ctx->pixel_weights[x + y * width];
++                PixelRefs *pixel_refs = &mi_ctx->pixel_refs[x + y * width];
++
++                /* Serial chroma stores keep the last visited x and y in each
++                 * subsampling cell. Preserve that representative at odd edges.
++                 * Plane 0 has already initialized fallback refs for every pixel. */
++                if (last_chroma && chroma &&
++                    ((((x + 1) & ((1 << mi_ctx->log2_chroma_w) - 1)) && x != width - 1) ||
++                     (((y + 1) & ((1 << mi_ctx->log2_chroma_h) - 1)) && y != height - 1)))
++                    continue;
++
++                for (i = 0; i < pixel_refs->nb; i++)
++                    weight_sum += pixel_weights->weights[i];
++
++                if (!weight_sum || !pixel_refs->nb) {
++                    pixel_weights->weights[0] = ALPHA_MAX - alpha;
++                    pixel_refs->refs[0] = 1;
++                    pixel_mvs->mvs[0][0] = 0;
++                    pixel_mvs->mvs[0][1] = 0;
++                    pixel_weights->weights[1] = alpha;
++                    pixel_refs->refs[1] = 2;
++                    pixel_mvs->mvs[1][0] = 0;
++                    pixel_mvs->mvs[1][1] = 0;
++                    pixel_refs->nb = 2;
++
++                    weight_sum = ALPHA_MAX;
++                }
++
++                if (chroma) {
++                    for (i = 0; i < pixel_refs->nb; i++) {
++                        Frame *frame = &mi_ctx->frames[pixel_refs->refs[i]];
++                        x_mv = (x >> mi_ctx->log2_chroma_w) + pixel_mvs->mvs[i][0] / (1 << mi_ctx->log2_chroma_w);
++                        y_mv = (y >> mi_ctx->log2_chroma_h) + pixel_mvs->mvs[i][1] / (1 << mi_ctx->log2_chroma_h);
++                        val += pixel_weights->weights[i] * frame->avf->data[plane][x_mv + y_mv * frame->avf->linesize[plane]];
++                    }
++                } else {
++                    for (i = 0; i < pixel_refs->nb; i++) {
++                        Frame *frame = &mi_ctx->frames[pixel_refs->refs[i]];
++                        x_mv = x + pixel_mvs->mvs[i][0];
++                        y_mv = y + pixel_mvs->mvs[i][1];
++                        val += pixel_weights->weights[i] * frame->avf->data[plane][x_mv + y_mv * frame->avf->linesize[plane]];
++                    }
++                }
++
++                val = ROUNDED_DIV(val, weight_sum);
++
++                if (chroma)
++                    avf_out->data[plane][(x >> mi_ctx->log2_chroma_w) + (y >> mi_ctx->log2_chroma_h) * avf_out->linesize[plane]] = val;
++                else
++                    avf_out->data[plane][x + y * avf_out->linesize[plane]] = val;
++            }
++    }
++}
++
++typedef struct MCFrameData {
++    AVFrame *out;
++    int alpha;
++    int last_chroma;
++} MCFrameData;
++
++static int set_frame_data_jobs(AVFilterContext *ctx, void *arg, int jobnr, int nb_jobs)
++{
++    MIContext *mi_ctx = ctx->priv;
++    MCFrameData *td = arg;
++    const int group = 1 << mi_ctx->log2_chroma_h;
++    const int groups = AV_CEIL_RSHIFT(td->out->height, mi_ctx->log2_chroma_h);
++    const int first = (groups * jobnr / nb_jobs) * group;
++    const int end = FFMIN((groups * (jobnr + 1) / nb_jobs) * group, td->out->height);
++
++    /* All planes of each complete chroma row group belong to one job. */
++    set_frame_data_rows(mi_ctx, td->alpha, td->out, first, end, td->last_chroma);
++    return 0;
++}
++
++static void set_frame_data_dispatch(AVFilterContext *ctx, MIContext *mi_ctx,
++                                    int alpha, AVFrame *avf_out)
++{
++    if (mi_ctx->me_mode != ME_MODE_BIDIR || !(mi_ctx->mci_accel & 12)) {
++        set_frame_data(mi_ctx, alpha, avf_out);
++    } else if (mi_ctx->mci_accel & 4) {
++        MCFrameData td = { .out = avf_out, .alpha = alpha,
++                           .last_chroma = !!(mi_ctx->mci_accel & 8) };
++        const int groups = AV_CEIL_RSHIFT(avf_out->height, mi_ctx->log2_chroma_h);
++        ff_filter_execute(ctx, set_frame_data_jobs, &td, NULL,
++                          FFMIN(groups, ff_filter_get_nb_threads(ctx)));
++    } else {
++        set_frame_data_rows(mi_ctx, alpha, avf_out, 0, avf_out->height, 1);
++    }
++}
++
++/* ---- mci_accel bit 16: the overlap lists replaced by sums (n-frame tests/probes/mci_fused/PLAN.md) ----
++ * bidirectional_obmc() stores, for every luma pixel, up to NB_PIXEL_MVS entries of vector, weight and frame, and
++ * set_frame_data() then only sums them. Here each accepted pair is added straight into a weighted sum, a weight sum
++ * and a pair count (and, at the one luma pixel that owns each chroma sample, into the chroma sums). Blocks are
++ * visited in the stock order, so every pixel receives its pairs in the stock order and the cap falls on the same
++ * pair. Threads own bands of whole chroma row groups; each walks all blocks and writes only its own rows. */
++#define MCI_FUSED_CAP (NB_PIXEL_MVS / 2)
++
++/* One row of one block where no clip can act: the six arrays never overlap. */
++static av_always_inline void fused_row(uint32_t *restrict racc, uint16_t *restrict rws,
++                                       uint8_t *restrict rcnt, const uint8_t *restrict t,
++                                       const uint8_t *restrict pa, const uint8_t *restrict pb,
++                                       int n, uint32_t wa, uint32_t wb)
++{
++    int i;
++#if defined(__clang__)
++#pragma clang loop vectorize(enable) interleave(disable)
++#endif
++    for (i = 0; i < n; i++) {
++        /* the weight, or 0 once the cap is reached: as a mask, not a branch, so gcc vectorises it as well */
++        const uint32_t m = t[i] & (uint32_t)-(int)(rcnt[i] < MCI_FUSED_CAP);
++        racc[i] += m * (wa * pa[i] + wb * pb[i]);
++        rws[i]  += m;
++        rcnt[i] += m != 0;
++    }
++}
++
++/* Finish one row: (sum + W/2) / W with W = 1024 w, or the plain blend where no pair landed (w = 0).
++ * floor(((sum + 512 w) >> 10) / w) is taken through a float32 division so the loop vectorises. It is exact:
++ * the numerator is below 2^20 and w below 2^12, so both convert exactly; the quotient r is at most 255.5; if r is
++ * an integer the division is exact, otherwise r is at least 1/w > 2^-12 from the next integer while the rounded
++ * quotient is within half an ulp, at most 2^-17, of r. Truncation therefore gives floor(r). */
++static av_always_inline void fused_finish(uint8_t *restrict dst, const uint32_t *restrict racc,
++                                          const uint16_t *restrict rws, const uint8_t *restrict pa,
++                                          const uint8_t *restrict pb, int n, uint32_t wa, uint32_t wb)
++{
++    int i;
++#if defined(__clang__)
++#pragma clang loop vectorize(enable) interleave(disable)
++#endif
++    for (i = 0; i < n; i++) {
++        const uint32_t w = rws[i];
++        const uint32_t has = (uint32_t)-(int)(w != 0);      /* all ones where a pair landed */
++        const uint32_t div = w + (~has & 1);                /* w, or 1 where w is 0 */
++        const uint32_t num = (racc[i] + (w << 9)) >> 10;
++#ifdef __FAST_MATH__   /* a reciprocal in place of the division would not be exact */
++        const uint32_t q = num / div;
++#else
++        const uint32_t q = (uint32_t)((float)num / (float)div);
++#endif
++        const uint32_t blend = (wa * pa[i] + wb * pb[i] + 512) >> 10;
++        dst[i] = (q & has) | (blend & ~has);
++    }
++}
++
++typedef struct MCFusedData {
++    AVFrame *out;
++    int alpha;
++} MCFusedData;
++
++static int fused_jobs(AVFilterContext *ctx, void *arg, int jobnr, int nb_jobs)
++{
++    MIContext *mi_ctx = ctx->priv;
++    MCFusedData *td = arg;
++    AVFrame *out = td->out;
++    const AVFrame *fa = mi_ctx->frames[1].avf;
++    const AVFrame *fb = mi_ctx->frames[2].avf;
++    const int alpha = td->alpha;
++    const uint32_t wa = ALPHA_MAX - alpha, wb = alpha;
++    const int width = out->width, height = out->height;
++    const int cw = mi_ctx->log2_chroma_w, ch = mi_ctx->log2_chroma_h;
++    const int chroma = mi_ctx->nb_planes >= 3;
++    const int xmask = (1 << cw) - 1, ymask = (1 << ch) - 1;
++    const int groups = AV_CEIL_RSHIFT(height, ch);
++    const int row0 = (groups * jobnr / nb_jobs) << ch;
++    const int row1 = FFMIN((groups * (jobnr + 1) / nb_jobs) << ch, height);
++    const int crow0 = row0 >> ch, crow1 = AV_CEIL_RSHIFT(row1, ch);
++    const int cwidth = AV_CEIL_RSHIFT(width, cw);
++    const int log2_mb = mi_ctx->log2_mb_size;
++    const int span = 2 << log2_mb;
++    const uint8_t *tab = obmc_tab_linear[4 - log2_mb];
++    uint32_t *acc = mi_ctx->fused_acc;
++    uint16_t *wsum = mi_ctx->fused_wsum;
++    uint8_t *cnt = mi_ctx->fused_cnt;
++    int dir, mb_x, mb_y, x, y, plane;
++
++    if (row0 >= row1)
++        return 0;
++
++    memset(acc  + (size_t)row0 * width, 0, (size_t)(row1 - row0) * width * sizeof(*acc));
++    memset(wsum + (size_t)row0 * width, 0, (size_t)(row1 - row0) * width * sizeof(*wsum));
++    memset(cnt  + (size_t)row0 * width, 0, (size_t)(row1 - row0) * width * sizeof(*cnt));
++    if (chroma)
++        for (plane = 0; plane < 2; plane++)
++            memset(mi_ctx->fused_cacc[plane] + (size_t)crow0 * cwidth, 0,
++                   (size_t)(crow1 - crow0) * cwidth * sizeof(*mi_ctx->fused_cacc[plane]));
++
++    for (dir = 0; dir < 2; dir++) {
++        const Block *blocks = mi_ctx->frames[2 - dir].blocks;
++        const int a = dir ? alpha : (ALPHA_MAX - alpha);
++
++        for (mb_y = 0; mb_y < mi_ctx->b_height; mb_y++)
++            for (mb_x = 0; mb_x < mi_ctx->b_width; mb_x++) {
++                int mv_x = blocks[mb_x + mb_y * mi_ctx->b_width].mvs[dir][0];
++                int mv_y = blocks[mb_x + mb_y * mi_ctx->b_width].mvs[dir][1];
++                const int start_x = (mb_x << log2_mb) - mi_ctx->mb_size / 2 + mv_x * a / ALPHA_MAX;
++                const int start_y = (mb_y << log2_mb) - mi_ctx->mb_size / 2 + mv_y * a / ALPHA_MAX;
++                const int startc_x = av_clip(start_x, 0, width - 1);
++                const int startc_y = av_clip(start_y, 0, height - 1);
++                const int endc_x = av_clip(start_x + span, 0, width - 1);
++                const int endc_y = av_clip(start_y + span, 0, height - 1);
++                const int y0 = FFMAX(startc_y, row0), y1 = FFMIN(endc_y, row1);
++                int ax, ay, bx, by;
++
++                if (y0 >= y1 || startc_x >= endc_x)
++                    continue;
++
++                if (dir) {
++                    mv_x = -mv_x;
++                    mv_y = -mv_y;
++                }
++                /* the two displacements of a pair, before the clip to the frame */
++                ax = (mv_x * alpha) / ALPHA_MAX;
++                ay = (mv_y * alpha) / ALPHA_MAX;
++                bx = -mv_x * (ALPHA_MAX - alpha) / ALPHA_MAX;
++                by = -mv_y * (ALPHA_MAX - alpha) / ALPHA_MAX;
++
++                if (startc_x + FFMIN(ax, bx) >= 0 && endc_x - 1 + FFMAX(ax, bx) <= width - 1 &&
++                    y0 + FFMIN(ay, by) >= 0 && y1 - 1 + FFMAX(ay, by) <= height - 1) {
++                    /* no clip can act on these pixels: the displacements are the block's constants */
++                    const int n = endc_x - startc_x;
++                    const int cax = ax / (1 << cw), cay = ay / (1 << ch);
++                    const int cbx = bx / (1 << cw), cby = by / (1 << ch);
++
++                    for (y = y0; y < y1; y++) {
++                        const uint8_t *t = tab + (startc_x - start_x) + ((y - start_y) << (log2_mb + 1));
++                        const uint8_t *pa = fa->data[0] + (y + ay) * fa->linesize[0] + startc_x + ax;
++                        const uint8_t *pb = fb->data[0] + (y + by) * fb->linesize[0] + startc_x + bx;
++                        uint32_t *racc = acc + (size_t)y * width + startc_x;
++                        uint16_t *rws = wsum + (size_t)y * width + startc_x;
++                        uint8_t *rcnt = cnt + (size_t)y * width + startc_x;
++
++                        if (chroma && !((y + 1) & ymask)) {
++                            /* this row owns a chroma row: its owning columns, before the counts move */
++                            const int cy = y >> ch;
++                            for (plane = 1; plane < 3; plane++) {
++                                const uint8_t *ca = fa->data[plane] + (cy + cay) * fa->linesize[plane];
++                                const uint8_t *cb = fb->data[plane] + (cy + cby) * fb->linesize[plane];
++                                uint32_t *cacc = mi_ctx->fused_cacc[plane - 1] + (size_t)cy * cwidth;
++                                for (x = startc_x | xmask; x < endc_x; x += xmask + 1) {
++                                    const uint32_t m = rcnt[x - startc_x] < MCI_FUSED_CAP ? t[x - startc_x] : 0;
++                                    cacc[x >> cw] += m * (wa * ca[(x >> cw) + cax] + wb * cb[(x >> cw) + cbx]);
++                                }
++                            }
++                        }
++                        fused_row(racc, rws, rcnt, t, pa, pb, n, wa, wb);
++                    }
++                } else {
++                    for (y = y0; y < y1; y++) {
++                        const int day = av_clip(ay, -y, height - y - 1);
++                        const int dby = av_clip(by, -y, height - y - 1);
++                        for (x = startc_x; x < endc_x; x++) {
++                            const uint32_t w = tab[(x - start_x) + ((y - start_y) << (log2_mb + 1))];
++                            const size_t p = (size_t)y * width + x;
++                            int dax, dbx;
++
++                            if (!w || cnt[p] >= MCI_FUSED_CAP)
++                                continue;
++                            dax = av_clip(ax, -x, width - x - 1);
++                            dbx = av_clip(bx, -x, width - x - 1);
++                            acc[p] += w * (wa * fa->data[0][(y + day) * fa->linesize[0] + x + dax] +
++                                           wb * fb->data[0][(y + dby) * fb->linesize[0] + x + dbx]);
++                            if (chroma && !((y + 1) & ymask) && !((x + 1) & xmask)) {
++                                const int cx = x >> cw, cy = y >> ch;
++                                for (plane = 1; plane < 3; plane++)
++                                    mi_ctx->fused_cacc[plane - 1][(size_t)cy * cwidth + cx] += w *
++                                        (wa * fa->data[plane][(cy + day / (1 << ch)) * fa->linesize[plane] + cx + dax / (1 << cw)] +
++                                         wb * fb->data[plane][(cy + dby / (1 << ch)) * fb->linesize[plane] + cx + dbx / (1 << cw)]);
++                            }
++                            wsum[p] += w;
++                            cnt[p]++;
++                        }
++                    }
++                }
++            }
++    }
++
++    /* finish: (sum + W/2) / W with W = 1024 * wsum; a pixel with no pair is the plain blend at its own position */
++    for (y = row0; y < row1; y++) {
++        const uint8_t *pa = fa->data[0] + y * fa->linesize[0];
++        const uint8_t *pb = fb->data[0] + y * fb->linesize[0];
++        const uint32_t *racc = acc + (size_t)y * width;
++        const uint16_t *rws = wsum + (size_t)y * width;
++        uint8_t *dst = out->data[0] + y * out->linesize[0];
++
++        fused_finish(dst, racc, rws, pa, pb, width, wa, wb);
++    }
++    if (chroma)
++        for (y = crow0; y < crow1; y++) {
++            /* the luma pixel that owns each chroma sample: the last one of its cell, inside the frame */
++            const int ly = FFMIN(((y + 1) << ch) - 1, height - 1);
++            const uint16_t *lws = wsum + (size_t)ly * width;
++            uint16_t *cws = mi_ctx->fused_cwsum + (size_t)y * cwidth;
++
++            for (x = 0; x < cwidth; x++)
++                cws[x] = lws[FFMIN(((x + 1) << cw) - 1, width - 1)];
++            for (plane = 1; plane < 3; plane++)
++                fused_finish(out->data[plane] + y * out->linesize[plane],
++                             mi_ctx->fused_cacc[plane - 1] + (size_t)y * cwidth, cws,
++                             fa->data[plane] + y * fa->linesize[plane],
++                             fb->data[plane] + y * fb->linesize[plane], cwidth, wa, wb);
++        }
++    return 0;
++}
++
++static void fused_dispatch(AVFilterContext *ctx, MIContext *mi_ctx, int alpha, AVFrame *avf_out)
++{
++    MCFusedData td = { .out = avf_out, .alpha = alpha };
++    const int groups = AV_CEIL_RSHIFT(avf_out->height, mi_ctx->log2_chroma_h);
++    const int threads = ff_filter_get_nb_threads(ctx);
++
++    /* more bands than threads, so unequal cores share the rows evenly */
++    ff_filter_execute(ctx, fused_jobs, &td, NULL, FFMIN(groups, threads > 1 ? 4 * threads : 1));
++}
++
+ static void var_size_bmc(MIContext *mi_ctx, Block *block, int x_mb, int y_mb, int n, int alpha)
+ {
+     int sb_x, sb_y;
+@@ -1053,7 +1586,7 @@
+                 nb_x = (((x - start_x) >> (mi_ctx->log2_mb_size - 1)) * 2 - 3) / 2;
+                 nb_y = (((y - start_y) >> (mi_ctx->log2_mb_size - 1)) * 2 - 3) / 2;
+ 
+-                if (nb_x || nb_y) {
++                if ((nb_x || nb_y) && mb_x + nb_x < mi_ctx->b_width && mb_y + nb_y < mi_ctx->b_height) {
+                     uint64_t sbad = sbads[nb_x + 1 + (nb_y + 1) * 3];
+                     nb = &mi_ctx->int_blocks[mb_x + nb_x + (mb_y + nb_y) * mi_ctx->b_width];
+ 
+@@ -1128,8 +1661,26 @@
+             break;
+         case MI_MODE_MCI:
+             if (mi_ctx->me_mode == ME_MODE_BIDIR) {
++                int64_t profile_start = mi_ctx->mci_profile ? av_gettime_relative() : 0;
++                if (mci_fused_enabled(mi_ctx)) {
++                    /* lists and output in one threaded pass; its whole time is reported as the overlap stage */
++                    fused_dispatch(ctx, mi_ctx, alpha, avf_out);
++                    if (mi_ctx->mci_profile) {
++                        mi_ctx->profile_overlap_us += av_gettime_relative() - profile_start;
++                        profile_start = av_gettime_relative();
++                    }
++                } else {
+                 bidirectional_obmc(mi_ctx, alpha);
+-                set_frame_data(mi_ctx, alpha, avf_out);
++                if (mi_ctx->mci_profile) {
++                    mi_ctx->profile_overlap_us += av_gettime_relative() - profile_start;
++                    profile_start = av_gettime_relative();
++                }
++                set_frame_data_dispatch(ctx, mi_ctx, alpha, avf_out);
++                }
++                if (mi_ctx->mci_profile) {
++                    mi_ctx->profile_output_us += av_gettime_relative() - profile_start;
++                    mi_ctx->profile_draws++;
++                }
+ 
+             } else if (mi_ctx->me_mode == ME_MODE_BILAT) {
+                 int mb_x, mb_y;
+@@ -1150,7 +1701,7 @@
+ 
+                     }
+ 
+-                set_frame_data(mi_ctx, alpha, avf_out);
++                set_frame_data_dispatch(ctx, mi_ctx, alpha, avf_out);
+             }
+ 
+             break;
+@@ -1208,12 +1759,12 @@
+     return 0;
+ }
+ 
+-static av_cold void free_blocks(Block *block, int sb)
++static av_cold void free_blocks(Block *block)
+ {
+     if (block->subs)
+-        free_blocks(block->subs, 1);
+-    if (sb)
+-        av_freep(&block);
++        for (int i = 0; i < 4; i++)
++            free_blocks(&block->subs[i]);
++    av_freep(&block->subs);
+ }
+ 
+ static av_cold void uninit(AVFilterContext *ctx)
+@@ -1221,12 +1772,23 @@
+     MIContext *mi_ctx = ctx->priv;
+     int i, m;
+ 
++    if (mi_ctx->mci_profile)
++        av_log(ctx, AV_LOG_INFO, "MCI_PROFILE pairs=%d draws=%d me_us=%"PRId64" overlap_us=%"PRId64" output_us=%"PRId64"\n",
++               mi_ctx->profile_pairs, mi_ctx->profile_draws, mi_ctx->profile_me_us,
++               mi_ctx->profile_overlap_us, mi_ctx->profile_output_us);
+     av_freep(&mi_ctx->pixel_mvs);
+     av_freep(&mi_ctx->pixel_weights);
+     av_freep(&mi_ctx->pixel_refs);
++    av_freep(&mi_ctx->fused_acc);
++    av_freep(&mi_ctx->fused_wsum);
++    av_freep(&mi_ctx->fused_cnt);
++    av_freep(&mi_ctx->fused_cacc[0]);
++    av_freep(&mi_ctx->fused_cacc[1]);
++    av_freep(&mi_ctx->fused_cwsum);
++    av_freep(&mi_ctx->wave_done);
+     if (mi_ctx->int_blocks)
+         for (m = 0; m < mi_ctx->b_count; m++)
+-            free_blocks(&mi_ctx->int_blocks[m], 0);
++            free_blocks(&mi_ctx->int_blocks[m]);
+     av_freep(&mi_ctx->int_blocks);
+ 
+     for (i = 0; i < NB_FRAMES; i++) {
+@@ -1260,6 +1822,7 @@
+     .p.name        = "minterpolate",
+     .p.description = NULL_IF_CONFIG_SMALL("Frame rate conversion using Motion Interpolation."),
+     .p.priv_class  = &minterpolate_class,
++    .p.flags       = AVFILTER_FLAG_SLICE_THREADS,
+     .priv_size     = sizeof(MIContext),
+     .uninit        = uninit,
+     FILTER_INPUTS(minterpolate_inputs),
+--- a/libavfilter/motion_estimation.c
++++ b/libavfilter/motion_estimation.c
+@@ -59,18 +59,19 @@
+ 
+ uint64_t ff_me_cmp_sad(AVMotionEstContext *me_ctx, int x_mb, int y_mb, int x_mv, int y_mv)
+ {
+-    const int linesize = me_ctx->linesize;
++    const int linesize_ref = me_ctx->linesize_ref;
++    const int linesize_cur = me_ctx->linesize_cur;
+     uint8_t *data_ref = me_ctx->data_ref;
+     uint8_t *data_cur = me_ctx->data_cur;
+     uint64_t sad = 0;
+     int i, j;
+ 
+-    data_ref += y_mv * linesize;
+-    data_cur += y_mb * linesize;
++    data_ref += y_mv * linesize_ref;
++    data_cur += y_mb * linesize_cur;
+ 
+     for (j = 0; j < me_ctx->mb_size; j++)
+         for (i = 0; i < me_ctx->mb_size; i++)
+-            sad += FFABS(data_ref[x_mv + i + j * linesize] - data_cur[x_mb + i + j * linesize]);
++            sad += FFABS(data_ref[x_mv + i + j * linesize_ref] - data_cur[x_mb + i + j * linesize_cur]);
+ 
+     return sad;
+ }
+--- a/libavfilter/motion_estimation.h
++++ b/libavfilter/motion_estimation.h
+@@ -22,6 +22,7 @@
+ #define AVFILTER_MOTION_ESTIMATION_H
+ 
+ #include <stdint.h>
++#include "libavutil/pixelutils.h"
+ 
+ #define AV_ME_METHOD_ESA        1
+ #define AV_ME_METHOD_TSS        2
+@@ -40,7 +41,7 @@
+ 
+ typedef struct AVMotionEstContext {
+     uint8_t *data_cur, *data_ref;
+-    int linesize;
++    int linesize_cur, linesize_ref;
+ 
+     int mb_size;
+     int search_param;
+@@ -56,6 +57,7 @@
+     int pred_x;     ///< median predictor x
+     int pred_y;     ///< median predictor y
+     AVMotionEstPredictor preds[2];
++    av_pixelutils_sad_fn mc_sad; ///< optional overlapped block SAD
+ 
+     uint64_t (*get_cost)(struct AVMotionEstContext *me_ctx, int x_mb, int y_mb,
+                          int mv_x, int mv_y);
+--- a/libavfilter/vf_mestimate.c
++++ b/libavfilter/vf_mestimate.c
+@@ -26,7 +26,6 @@
+ #include "libavutil/motion_vector.h"
+ #include "avfilter.h"
+ #include "filters.h"
+-#include "video.h"
+ 
+ typedef struct MEContext {
+     const AVClass *class;
+@@ -146,7 +145,7 @@
+     int32_t mv_count = 0;
+     int ret;
+ 
+-    if (frame->pts == AV_NOPTS_VALUE) {
++    if (frame && frame->pts == AV_NOPTS_VALUE) {
+         ret = ff_filter_frame(ctx->outputs[0], frame);
+         return ret;
+     }
+@@ -160,6 +159,8 @@
+     s->mv_table[1] = memcpy(s->mv_table[1], s->mv_table[0], sizeof(*s->mv_table[0]) * s->b_count);
+ 
+     if (!s->cur) {
++        if (!frame)
++            return 0;
+         s->cur = av_frame_clone(frame);
+         if (!s->cur)
+             return AVERROR(ENOMEM);
+@@ -172,17 +173,22 @@
+     if (!out)
+         return AVERROR(ENOMEM);
+ 
+-    sd = av_frame_new_side_data(out, AV_FRAME_DATA_MOTION_VECTORS, 2 * s->b_count * sizeof(AVMotionVector));
++    /* The last frame has no forward reference. */
++    const int nb_dirs = s->next ? 2 : 1;
++
++    sd = av_frame_new_side_data(out, AV_FRAME_DATA_MOTION_VECTORS,
++                                nb_dirs * s->b_count * sizeof(AVMotionVector));
+     if (!sd) {
+         av_frame_free(&out);
+         return AVERROR(ENOMEM);
+     }
+ 
+     me_ctx->data_cur = s->cur->data[0];
+-    me_ctx->linesize = s->cur->linesize[0];
+-
+-    for (dir = 0; dir < 2; dir++) {
+-        me_ctx->data_ref = (dir ? s->next : s->prev)->data[0];
++    me_ctx->linesize_cur = s->cur->linesize[0];
++
++    for (dir = 0; dir < nb_dirs; dir++) {
++        me_ctx->data_ref     = (dir ? s->next : s->prev)->data[0];
++        me_ctx->linesize_ref = (dir ? s->next : s->prev)->linesize[0];
+ 
+         if (s->method == AV_ME_METHOD_DS)
+             SEARCH_MV(ds);
+@@ -326,6 +332,19 @@
+     return ff_filter_frame(ctx->outputs[0], out);
+ }
+ 
++static int request_frame(AVFilterLink *outlink)
++{
++    AVFilterContext *ctx = outlink->src;
++    MEContext *s = ctx->priv;
++    int ret;
++
++    ret = ff_request_frame(ctx->inputs[0]);
++    if (ret == AVERROR_EOF && s->next)
++        ret = filter_frame(ctx->inputs[0], NULL);
++
++    return ret;
++}
++
+ static av_cold void uninit(AVFilterContext *ctx)
+ {
+     MEContext *s = ctx->priv;
+@@ -345,6 +364,14 @@
+         .type          = AVMEDIA_TYPE_VIDEO,
+         .filter_frame  = filter_frame,
+         .config_props  = config_input,
++    },
++};
++
++static const AVFilterPad mestimate_outputs[] = {
++    {
++        .name          = "default",
++        .type          = AVMEDIA_TYPE_VIDEO,
++        .request_frame = request_frame,
+     },
+ };
+ 
+@@ -356,6 +383,6 @@
+     .priv_size     = sizeof(MEContext),
+     .uninit        = uninit,
+     FILTER_INPUTS(mestimate_inputs),
+-    FILTER_OUTPUTS(ff_video_default_filterpad),
++    FILTER_OUTPUTS(mestimate_outputs),
+     FILTER_PIXFMTS_ARRAY(pix_fmts),
+ };
