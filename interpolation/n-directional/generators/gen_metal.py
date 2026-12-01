@@ -45,6 +45,9 @@ Cadence repository), and it must match this:
     current parameter values (RPN over numbers, parameter names and + - * / > < = !), and a false pass is SKIPPED: not
     dispatched, its SAVE not flipped. graph.json carries it as "when_rpn" (null when absent). The tail's passes are all
     gated, and the tail's last pass re-saves FRAME_MIX, so with read_view = 0 the picture is the shader's own.
+  - "per_pair" on a pass (2026-11-30): true when its output depends only on the source pair (no mix_t, no rts_mix,
+    only per-pair inputs). A host may leave such a pass undispatched when pair_changed is 0 and let its last output
+    stand: the picture is bit-identical, and between the same two frames only the passes that read the phase run.
 
 The traps this encodes: a `//!` line ALWAYS terminates a body (bodies comment with plain //); WIDTH/HEIGHT are RPN over
 HOOKED.w/h and literals, evaluated by the HOST, carried symbolically here; SAVE names never collide with STORAGE names
@@ -303,7 +306,40 @@ def emit_pass(idx, p):
     return stem
 
 stems = [emit_pass(idx, p) for idx, p in enumerate(passes)]
+
+# "per_pair": a pass whose output depends only on the source pair -- its body names neither mix_t nor rts_mix and it
+# reads no texture that does -- writes the same picture for every output between the same two frames, so a host may
+# leave it undispatched on a repeated pair (pair_changed 0) and let its last output stand. The ping-pong pairs are keyed
+# by SAVE name, so that is safe only if no pass that still runs reads a name part-way through a chain of skipped
+# writers, or shares a SAVE name with one; a graph that breaks either is marked per_pair nowhere (every pass runs).
+MIX_WORDS = re.compile(r"\b(mix_t|rts_mix)\b")
+mixdep, per = set(), []
+for p in passes:
+    reads = [n for n in p["binds"] if n not in storage_names and n not in FRAME_BINDS]
+    dep = bool(MIX_WORDS.search(p["body"])) or any(r in mixdep for r in reads)
+    per.append(not dep)
+    if dep:
+        mixdep.add(p["save"])
+last_writer = {p["save"]: i for i, p in enumerate(passes) if per[i]}
+unsafe = []
+for i, p in enumerate(passes):
+    if per[i]:
+        continue
+    for n in p["binds"]:
+        if n in storage_names or n in FRAME_BINDS:
+            continue
+        writers = [j for j in range(i) if passes[j]["save"] == n]
+        if writers and per[writers[-1]] and writers[-1] != last_writer.get(n):
+            unsafe.append((p["save"], n))
+    if any(per[j] and passes[j]["save"] == p["save"] for j in range(len(passes))):
+        unsafe.append((p["save"], "shares its SAVE name with a per-pair pass"))
+if unsafe:
+    print(f"per_pair: not marked, the skip would be unsafe here: {unsafe}")
+    per = [False] * len(passes)
+for g, flag in zip(graph["passes"], per):
+    g["per_pair"] = flag
 (outdir / "graph.json").write_text(json.dumps(graph, indent=1) + "\n")
+print(f"per_pair: {sum(per)} of {len(per)} passes")
 gated = sum(1 for p in passes if p["when"])
 print(f"{len(passes)} passes ({gated} gated by WHEN), {len(textures)} textures "
       f"({len(storage_names)} storage), window {window}, {len(params)} params -> {outdir}")

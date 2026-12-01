@@ -449,11 +449,28 @@ float alias_range(vec2 uv, bool ba) {
 vec4 alias_basins(vec2 uv, bool ba, out float margin) {
     margin = 1000000.0;
     if (alias_range(uv, ba) < 0.02) return vec4(0.0);
+    // The 49 shifts' 5 x 5 windows read the cell's own frame at 25 places and the other on one 11 x 11 grid: each once.
+    float own[25], oth[121];
+    for (int y = -2; y <= 2; y++)
+        for (int x = -2; x <= 2; x++) {
+            vec2 o = vec2(float(x), float(y)) * LUMA_A_E_pt;
+            own[(y + 2) * 5 + x + 2] = ba ? LUMA_B_E_tex(uv + o).r : LUMA_A_E_tex(uv + o).r;
+        }
+    for (int y = -5; y <= 5; y++)
+        for (int x = -5; x <= 5; x++) {
+            vec2 w = uv + vec2(float(x), float(y)) * LUMA_A_E_pt;
+            oth[(y + 5) * 11 + x + 5] = ba ? LUMA_A_E_tex(w).r : LUMA_B_E_tex(w).r;
+        }
     float c[49];
     float cmin = 1.0e30, csum = 0.0;
     int i1 = 24;
     for (int j = 0; j < 49; j++) {
-        float s = alias_sad(uv, vec2(float(j % 7 - 3), float(j / 7 - 3)), ba);
+        int dx = j % 7 - 3, dy = j / 7 - 3;
+        float s = 0.0;
+        for (int v = -2; v <= 2; v++)
+            for (int u = -2; u <= 2; u++)
+                s += abs(own[(v + 2) * 5 + u + 2] - oth[(dy + v + 5) * 11 + dx + u + 5]);
+        s += ALIAS_LAMBDA * (abs(float(dx)) + abs(float(dy)));
         c[j] = s; csum += s;
         if (s < cmin) { cmin = s; i1 = j; }
     }
@@ -2115,14 +2132,30 @@ vec2 aperture_w(vec2 uv, bool ba) {
     float th = 0.5 * atan(2.0 * jxy, jxx - jyy);
     return vec2(-sin(th), cos(th)) * sqrt(smoothstep(0.5, 0.9, coh)) * 1.0;
 }
-// The best whole-texel shift within +-2 of a 1/8-level basin doubled into this level's texels.
+// The best whole-texel shift within +-2 of a 1/8-level basin doubled into this level's texels. The 25 shifts' 5 x 5
+// windows read the cell's own frame at the same 25 places and the other frame on one 9 x 9 grid: each is read once.
 vec2 refine(vec2 uv, vec2 s, bool ba, out float cbest) {
+    float own[25], oth[81];
+    for (int y = -2; y <= 2; y++)
+        for (int x = -2; x <= 2; x++) {
+            vec2 o = vec2(float(x), float(y)) * LUMA_A_Q_pt;
+            own[(y + 2) * 5 + x + 2] = ba ? LUMA_B_Q_tex(uv + o).r : LUMA_A_Q_tex(uv + o).r;
+        }
+    for (int y = -4; y <= 4; y++)
+        for (int x = -4; x <= 4; x++) {
+            vec2 w = uv + (s + vec2(float(x), float(y))) * LUMA_A_Q_pt;
+            oth[(y + 4) * 9 + x + 4] = ba ? LUMA_A_Q_tex(w).r : LUMA_B_Q_tex(w).r;
+        }
     vec2 best = s;
     cbest = 1.0e30;
     for (int y = -2; y <= 2; y++)
         for (int x = -2; x <= 2; x++) {
+            float c = 0.0;
+            for (int v = -2; v <= 2; v++)
+                for (int u = -2; u <= 2; u++)
+                    c += abs(own[(v + 2) * 5 + u + 2] - oth[(y + v + 4) * 9 + x + u + 4]);
             vec2 d = s + vec2(float(x), float(y));
-            float c = qsad(uv, d, ba);
+            c += ALIAS_LAMBDA * (abs(d.x) + abs(d.y));
             if (c < cbest) { cbest = c; best = d; }
         }
     return best;

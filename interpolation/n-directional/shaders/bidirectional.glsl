@@ -427,11 +427,28 @@ float alias_range(vec2 uv, bool ba) {
 vec4 alias_basins(vec2 uv, bool ba, out float margin) {
     margin = 1000000.0;
     if (alias_range(uv, ba) < 0.02) return vec4(0.0);
+    // The 49 shifts' 5 x 5 windows read the cell's own frame at 25 places and the other on one 11 x 11 grid: each once.
+    float own[25], oth[121];
+    for (int y = -2; y <= 2; y++)
+        for (int x = -2; x <= 2; x++) {
+            vec2 o = vec2(float(x), float(y)) * LUMA_A_E_pt;
+            own[(y + 2) * 5 + x + 2] = ba ? LUMA_B_E_tex(uv + o).r : LUMA_A_E_tex(uv + o).r;
+        }
+    for (int y = -5; y <= 5; y++)
+        for (int x = -5; x <= 5; x++) {
+            vec2 w = uv + vec2(float(x), float(y)) * LUMA_A_E_pt;
+            oth[(y + 5) * 11 + x + 5] = ba ? LUMA_A_E_tex(w).r : LUMA_B_E_tex(w).r;
+        }
     float c[49];
     float cmin = 1.0e30, csum = 0.0;
     int i1 = 24;
     for (int j = 0; j < 49; j++) {
-        float s = alias_sad(uv, vec2(float(j % 7 - 3), float(j / 7 - 3)), ba);
+        int dx = j % 7 - 3, dy = j / 7 - 3;
+        float s = 0.0;
+        for (int v = -2; v <= 2; v++)
+            for (int u = -2; u <= 2; u++)
+                s += abs(own[(v + 2) * 5 + u + 2] - oth[(dy + v + 5) * 11 + dx + u + 5]);
+        s += ALIAS_LAMBDA * (abs(float(dx)) + abs(float(dy)));
         c[j] = s; csum += s;
         if (s < cmin) { cmin = s; i1 = j; }
     }
@@ -2093,14 +2110,30 @@ vec2 aperture_w(vec2 uv, bool ba) {
     float th = 0.5 * atan(2.0 * jxy, jxx - jyy);
     return vec2(-sin(th), cos(th)) * sqrt(smoothstep(0.5, 0.9, coh)) * 1.0;
 }
-// The best whole-texel shift within +-2 of a 1/8-level basin doubled into this level's texels.
+// The best whole-texel shift within +-2 of a 1/8-level basin doubled into this level's texels. The 25 shifts' 5 x 5
+// windows read the cell's own frame at the same 25 places and the other frame on one 9 x 9 grid: each is read once.
 vec2 refine(vec2 uv, vec2 s, bool ba, out float cbest) {
+    float own[25], oth[81];
+    for (int y = -2; y <= 2; y++)
+        for (int x = -2; x <= 2; x++) {
+            vec2 o = vec2(float(x), float(y)) * LUMA_A_Q_pt;
+            own[(y + 2) * 5 + x + 2] = ba ? LUMA_B_Q_tex(uv + o).r : LUMA_A_Q_tex(uv + o).r;
+        }
+    for (int y = -4; y <= 4; y++)
+        for (int x = -4; x <= 4; x++) {
+            vec2 w = uv + (s + vec2(float(x), float(y))) * LUMA_A_Q_pt;
+            oth[(y + 4) * 9 + x + 4] = ba ? LUMA_A_Q_tex(w).r : LUMA_B_Q_tex(w).r;
+        }
     vec2 best = s;
     cbest = 1.0e30;
     for (int y = -2; y <= 2; y++)
         for (int x = -2; x <= 2; x++) {
+            float c = 0.0;
+            for (int v = -2; v <= 2; v++)
+                for (int u = -2; u <= 2; u++)
+                    c += abs(own[(v + 2) * 5 + u + 2] - oth[(y + v + 4) * 9 + x + u + 4]);
             vec2 d = s + vec2(float(x), float(y));
-            float c = qsad(uv, d, ba);
+            c += ALIAS_LAMBDA * (abs(d.x) + abs(d.y));
             if (c < cbest) { cbest = c; best = d; }
         }
     return best;
@@ -4175,22 +4208,28 @@ const float FA_Q2H = 2.0;      // half-res texels per quarter texel (the levels 
 const float FA_TAP = 2.0;      // half-res texels between taps
 const int FA_NT = 25;
 const ivec2 FA_T[FA_NT] = ivec2[FA_NT](ivec2(-3, -3), ivec2(-1, -3), ivec2(1, -3), ivec2(3, -3), ivec2(-2, -2), ivec2(0, -2), ivec2(2, -2), ivec2(-3, -1), ivec2(-1, -1), ivec2(1, -1), ivec2(3, -1), ivec2(-2, 0), ivec2(0, 0), ivec2(2, 0), ivec2(-3, 1), ivec2(-1, 1), ivec2(1, 1), ivec2(3, 1), ivec2(-2, 2), ivec2(0, 2), ivec2(2, 2), ivec2(-3, 3), ivec2(-1, 3), ivec2(1, 3), ivec2(3, 3));
-float fa_cost(vec2 uv, vec2 v) {
+// The texel's own 25 taps are the same for every candidate (every call passes this texel's uv): fa_load() reads
+// them once at the top of the pass and the cost takes them as an argument. A re-rounding of the old cost (the
+// compiler rounds the two forms' sample positions alike or not): withheld real frames level (+0.002 dB, 19 clips).
+void fa_load(vec2 uv, out float own[FA_NT]) {
+    for (int k = 0; k < FA_NT; k++) own[k] = LUMA_A_H_tex(uv + vec2(FA_T[k]) * FA_TAP * LUMA_A_H_pt).r;
+}
+float fa_cost(vec2 uv, vec2 v, float own[FA_NT]) {
     vec2 d = v * FA_Q2H * LUMA_A_H_pt;
     float s = 0.0;
     for (int k = 0; k < FA_NT; k++) {
         vec2 o = vec2(FA_T[k]) * FA_TAP * LUMA_A_H_pt;
-        s += abs(LUMA_A_H_tex(uv + o).r - LUMA_B_H_tex(uv + d + o).r);
+        s += abs(own[k] - LUMA_B_H_tex(uv + d + o).r);
     }
     return s / float(FA_NT);
 }
 const ivec2 FA_DIR[8] = ivec2[8](ivec2(1, 0), ivec2(-1, 0), ivec2(0, 1), ivec2(0, -1), ivec2(1, 1), ivec2(-1, -1), ivec2(1, -1), ivec2(-1, 1));
-vec2 fa_refine(vec2 uv, vec2 v, inout float c) {      // 4-neighbour steps of 1, 1/2, 1/4 quarter texel (4, 2, 1 px)
+vec2 fa_refine(vec2 uv, vec2 v, inout float c, float own[FA_NT]) {      // 4-neighbour steps of 1, 1/2, 1/4 quarter texel (4, 2, 1 px)
     for (int st = 0; st < 3; st++) {
         vec2 b0 = v; float s = st == 0 ? 1.0 : st == 1 ? 0.5 : 0.25;
         for (int k = 0; k < 4; k++) {
             vec2 w = b0 + vec2(FA_DIR[k]) * s;
-            float cw = fa_cost(uv, w);
+            float cw = fa_cost(uv, w, own);
             if (cw < c) { c = cw; v = w; }
         }
     }
@@ -4201,6 +4240,7 @@ vec4 hook() {
     if (!pair_changed)
         return imageLoad(FA_AB_0_ST, coord);
     vec2 uv = FLOW_Q_AB_pos;
+    float own[FA_NT]; fa_load(uv, own);
     vec2 v0 = FLOW_Q_AB_tex(uv).xy;
     vec2 outv = v0;
     vec2 ec = (floor(uv * FAV_AB_size) + 0.5) / FAV_AB_size;
@@ -4213,7 +4253,7 @@ vec4 hook() {
         if (length(rawv[m] - v0) < 1.5) { n0 += fn[m]; continue; }
         cv[nc] = rawv[m]; cn[nc] = fn[m]; nc++;
     }
-    float c0 = fa_cost(uv, v0);
+    float c0 = fa_cost(uv, v0, own);
     bool want = c0 >= 4.0 / 255.0;                       // badly matched
     bool lat = nc > 0 && cn[0] >= 8.0 && cn[0] > n0;    // or the far majority holds another vector
     if (want)                            // its near neighbours' vectors too (a small object's motion has few far votes)
@@ -4229,9 +4269,9 @@ vec4 hook() {
     if (nc > 0 && (want || lat)) {
         float rc[8]; float lo = c0, hi = c0;
         bool done = false;
-        rc[0] = fa_cost(uv, cv[0]);
+        rc[0] = fa_cost(uv, cv[0], own);
         if (want) {
-            for (int m = 0; m < nc; m++) { if (m > 0) rc[m] = fa_cost(uv, cv[m]); lo = min(lo, rc[m]); hi = max(hi, rc[m]); }
+            for (int m = 0; m < nc; m++) { if (m > 0) rc[m] = fa_cost(uv, cv[m], own); lo = min(lo, rc[m]); hi = max(hi, rc[m]); }
             want = hi > 1.0 * lo + 1.0 / 255.0;            // a flat patch matches everything alike: nothing to choose
         }
         float c0r = c0; vec2 v0r = v0;
@@ -4239,11 +4279,11 @@ vec4 hook() {
             int k1 = 0, k2 = -1;                   // the best two raw matches, and the far majority (the first)
             for (int m = 1; m < nc; m++) { if (rc[m] < rc[k1]) { k2 = k1; k1 = m; } else if (k2 < 0 || rc[m] < rc[k2]) k2 = m; }
             // the texel's own vector, refined the same way, is what the others must beat
-            v0r = fa_refine(uv, v0, c0r);
+            v0r = fa_refine(uv, v0, c0r, own);
             float cb = 1.0e9; int kb = -1; vec2 rv[8];
             for (int m = 0; m < nc; m++) {
                 rv[m] = cv[m];
-                if (m == 0 || m == k1 || m == k2) rv[m] = fa_refine(uv, cv[m], rc[m]);
+                if (m == 0 || m == k1 || m == k2) rv[m] = fa_refine(uv, cv[m], rc[m], own);
                 if (rc[m] < cb) { cb = rc[m]; kb = m; }
             }
             if (c0r < 0.5 * c0) outv = v0r;
@@ -4261,11 +4301,11 @@ vec4 hook() {
             vec2 vo = want ? v0r : v0, vm = cv[0];
             // above 4 x + 8/255, plainly no match (an ordinary moving object): nothing to refine
             if (cm <= co * 4.0 + 8.0 / 255.0) {
-                if (!want) vm = fa_refine(uv, vm, cm);
+                if (!want) vm = fa_refine(uv, vm, cm, own);
                 if (cm <= co * (1.0 + 0.5) + 1.0 / 255.0) {
-                    if (!want) vo = fa_refine(uv, vo, co);
+                    if (!want) vo = fa_refine(uv, vo, co, own);
                     if (cm <= co * (1.0 + 0.5) + 1.0 / 255.0 && length(vm - vo) >= 1.5
-                        && fa_cost(uv, 0.5 * (vo + vm)) > 1.5 * max(co, cm) + 1.0 / 255.0) outv = vm;
+                        && fa_cost(uv, 0.5 * (vo + vm), own) > 1.5 * max(co, cm) + 1.0 / 255.0) outv = vm;
                 }
             }
         }
@@ -4362,22 +4402,28 @@ const float FA_Q2H = 2.0;      // half-res texels per quarter texel (the levels 
 const float FA_TAP = 2.0;      // half-res texels between taps
 const int FA_NT = 25;
 const ivec2 FA_T[FA_NT] = ivec2[FA_NT](ivec2(-3, -3), ivec2(-1, -3), ivec2(1, -3), ivec2(3, -3), ivec2(-2, -2), ivec2(0, -2), ivec2(2, -2), ivec2(-3, -1), ivec2(-1, -1), ivec2(1, -1), ivec2(3, -1), ivec2(-2, 0), ivec2(0, 0), ivec2(2, 0), ivec2(-3, 1), ivec2(-1, 1), ivec2(1, 1), ivec2(3, 1), ivec2(-2, 2), ivec2(0, 2), ivec2(2, 2), ivec2(-3, 3), ivec2(-1, 3), ivec2(1, 3), ivec2(3, 3));
-float fa_cost(vec2 uv, vec2 v) {
+// The texel's own 25 taps are the same for every candidate (every call passes this texel's uv): fa_load() reads
+// them once at the top of the pass and the cost takes them as an argument. A re-rounding of the old cost (the
+// compiler rounds the two forms' sample positions alike or not): withheld real frames level (+0.002 dB, 19 clips).
+void fa_load(vec2 uv, out float own[FA_NT]) {
+    for (int k = 0; k < FA_NT; k++) own[k] = LUMA_B_H_tex(uv + vec2(FA_T[k]) * FA_TAP * LUMA_B_H_pt).r;
+}
+float fa_cost(vec2 uv, vec2 v, float own[FA_NT]) {
     vec2 d = v * FA_Q2H * LUMA_B_H_pt;
     float s = 0.0;
     for (int k = 0; k < FA_NT; k++) {
         vec2 o = vec2(FA_T[k]) * FA_TAP * LUMA_B_H_pt;
-        s += abs(LUMA_B_H_tex(uv + o).r - LUMA_A_H_tex(uv + d + o).r);
+        s += abs(own[k] - LUMA_A_H_tex(uv + d + o).r);
     }
     return s / float(FA_NT);
 }
 const ivec2 FA_DIR[8] = ivec2[8](ivec2(1, 0), ivec2(-1, 0), ivec2(0, 1), ivec2(0, -1), ivec2(1, 1), ivec2(-1, -1), ivec2(1, -1), ivec2(-1, 1));
-vec2 fa_refine(vec2 uv, vec2 v, inout float c) {      // 4-neighbour steps of 1, 1/2, 1/4 quarter texel (4, 2, 1 px)
+vec2 fa_refine(vec2 uv, vec2 v, inout float c, float own[FA_NT]) {      // 4-neighbour steps of 1, 1/2, 1/4 quarter texel (4, 2, 1 px)
     for (int st = 0; st < 3; st++) {
         vec2 b0 = v; float s = st == 0 ? 1.0 : st == 1 ? 0.5 : 0.25;
         for (int k = 0; k < 4; k++) {
             vec2 w = b0 + vec2(FA_DIR[k]) * s;
-            float cw = fa_cost(uv, w);
+            float cw = fa_cost(uv, w, own);
             if (cw < c) { c = cw; v = w; }
         }
     }
@@ -4388,6 +4434,7 @@ vec4 hook() {
     if (!pair_changed)
         return imageLoad(FA_BA_0_ST, coord);
     vec2 uv = FLOW_Q_BA_pos;
+    float own[FA_NT]; fa_load(uv, own);
     vec2 v0 = FLOW_Q_BA_tex(uv).xy;
     vec2 outv = v0;
     vec2 ec = (floor(uv * FAV_BA_size) + 0.5) / FAV_BA_size;
@@ -4400,7 +4447,7 @@ vec4 hook() {
         if (length(rawv[m] - v0) < 1.5) { n0 += fn[m]; continue; }
         cv[nc] = rawv[m]; cn[nc] = fn[m]; nc++;
     }
-    float c0 = fa_cost(uv, v0);
+    float c0 = fa_cost(uv, v0, own);
     bool want = c0 >= 4.0 / 255.0;                       // badly matched
     bool lat = nc > 0 && cn[0] >= 8.0 && cn[0] > n0;    // or the far majority holds another vector
     if (want)                            // its near neighbours' vectors too (a small object's motion has few far votes)
@@ -4416,9 +4463,9 @@ vec4 hook() {
     if (nc > 0 && (want || lat)) {
         float rc[8]; float lo = c0, hi = c0;
         bool done = false;
-        rc[0] = fa_cost(uv, cv[0]);
+        rc[0] = fa_cost(uv, cv[0], own);
         if (want) {
-            for (int m = 0; m < nc; m++) { if (m > 0) rc[m] = fa_cost(uv, cv[m]); lo = min(lo, rc[m]); hi = max(hi, rc[m]); }
+            for (int m = 0; m < nc; m++) { if (m > 0) rc[m] = fa_cost(uv, cv[m], own); lo = min(lo, rc[m]); hi = max(hi, rc[m]); }
             want = hi > 1.0 * lo + 1.0 / 255.0;            // a flat patch matches everything alike: nothing to choose
         }
         float c0r = c0; vec2 v0r = v0;
@@ -4426,11 +4473,11 @@ vec4 hook() {
             int k1 = 0, k2 = -1;                   // the best two raw matches, and the far majority (the first)
             for (int m = 1; m < nc; m++) { if (rc[m] < rc[k1]) { k2 = k1; k1 = m; } else if (k2 < 0 || rc[m] < rc[k2]) k2 = m; }
             // the texel's own vector, refined the same way, is what the others must beat
-            v0r = fa_refine(uv, v0, c0r);
+            v0r = fa_refine(uv, v0, c0r, own);
             float cb = 1.0e9; int kb = -1; vec2 rv[8];
             for (int m = 0; m < nc; m++) {
                 rv[m] = cv[m];
-                if (m == 0 || m == k1 || m == k2) rv[m] = fa_refine(uv, cv[m], rc[m]);
+                if (m == 0 || m == k1 || m == k2) rv[m] = fa_refine(uv, cv[m], rc[m], own);
                 if (rc[m] < cb) { cb = rc[m]; kb = m; }
             }
             if (c0r < 0.5 * c0) outv = v0r;
@@ -4448,11 +4495,11 @@ vec4 hook() {
             vec2 vo = want ? v0r : v0, vm = cv[0];
             // above 4 x + 8/255, plainly no match (an ordinary moving object): nothing to refine
             if (cm <= co * 4.0 + 8.0 / 255.0) {
-                if (!want) vm = fa_refine(uv, vm, cm);
+                if (!want) vm = fa_refine(uv, vm, cm, own);
                 if (cm <= co * (1.0 + 0.5) + 1.0 / 255.0) {
-                    if (!want) vo = fa_refine(uv, vo, co);
+                    if (!want) vo = fa_refine(uv, vo, co, own);
                     if (cm <= co * (1.0 + 0.5) + 1.0 / 255.0 && length(vm - vo) >= 1.5
-                        && fa_cost(uv, 0.5 * (vo + vm)) > 1.5 * max(co, cm) + 1.0 / 255.0) outv = vm;
+                        && fa_cost(uv, 0.5 * (vo + vm), own) > 1.5 * max(co, cm) + 1.0 / 255.0) outv = vm;
                 }
             }
         }
@@ -5237,22 +5284,28 @@ const float FA_Q2H = 2.0;      // half-res texels per quarter texel (the levels 
 const float FA_TAP = 2.0;      // half-res texels between taps
 const int FA_NT = 25;
 const ivec2 FA_T[FA_NT] = ivec2[FA_NT](ivec2(-3, -3), ivec2(-1, -3), ivec2(1, -3), ivec2(3, -3), ivec2(-2, -2), ivec2(0, -2), ivec2(2, -2), ivec2(-3, -1), ivec2(-1, -1), ivec2(1, -1), ivec2(3, -1), ivec2(-2, 0), ivec2(0, 0), ivec2(2, 0), ivec2(-3, 1), ivec2(-1, 1), ivec2(1, 1), ivec2(3, 1), ivec2(-2, 2), ivec2(0, 2), ivec2(2, 2), ivec2(-3, 3), ivec2(-1, 3), ivec2(1, 3), ivec2(3, 3));
-float fa_cost(vec2 uv, vec2 v) {
+// The texel's own 25 taps are the same for every candidate (every call passes this texel's uv): fa_load() reads
+// them once at the top of the pass and the cost takes them as an argument. A re-rounding of the old cost (the
+// compiler rounds the two forms' sample positions alike or not): withheld real frames level (+0.002 dB, 19 clips).
+void fa_load(vec2 uv, out float own[FA_NT]) {
+    for (int k = 0; k < FA_NT; k++) own[k] = LUMA_A_H_tex(uv + vec2(FA_T[k]) * FA_TAP * LUMA_A_H_pt).r;
+}
+float fa_cost(vec2 uv, vec2 v, float own[FA_NT]) {
     vec2 d = v * FA_Q2H * LUMA_A_H_pt;
     float s = 0.0;
     for (int k = 0; k < FA_NT; k++) {
         vec2 o = vec2(FA_T[k]) * FA_TAP * LUMA_A_H_pt;
-        s += abs(LUMA_A_H_tex(uv + o).r - LUMA_B_H_tex(uv + d + o).r);
+        s += abs(own[k] - LUMA_B_H_tex(uv + d + o).r);
     }
     return s / float(FA_NT);
 }
 const ivec2 FA_DIR[8] = ivec2[8](ivec2(1, 0), ivec2(-1, 0), ivec2(0, 1), ivec2(0, -1), ivec2(1, 1), ivec2(-1, -1), ivec2(1, -1), ivec2(-1, 1));
-vec2 fa_refine(vec2 uv, vec2 v, inout float c) {      // axis steps of 1, 1/2, 1/4 quarter texel (4, 2, 1 px)
+vec2 fa_refine(vec2 uv, vec2 v, inout float c, float own[FA_NT]) {      // axis steps of 1, 1/2, 1/4 quarter texel (4, 2, 1 px)
     for (int st = 0; st < 3; st++) {
         vec2 b0 = v; float s = st == 0 ? 1.0 : st == 1 ? 0.5 : 0.25;
         for (int k = 0; k < 4; k++) {
             vec2 w = b0 + vec2(FA_DIR[k]) * s;
-            float cw = fa_cost(uv, w);
+            float cw = fa_cost(uv, w, own);
             if (cw < c) { c = cw; v = w; }
         }
     }
@@ -5263,6 +5316,7 @@ vec4 hook() {
     if (!pair_changed)
         return imageLoad(FA_AB_1_ST, coord);
     vec2 uv = FLOW_Q_AB_pos;
+    float own[FA_NT]; fa_load(uv, own);
     vec2 v0 = FLOW_Q_AB_tex(uv).xy;
     vec2 outv = v0;
     vec2 ec = (floor(uv * FAV_AB2_size) + 0.5) / FAV_AB2_size;
@@ -5275,7 +5329,7 @@ vec4 hook() {
         if (length(rawv[m] - v0) < 1.5) { n0 += fn[m]; continue; }
         cv[nc] = rawv[m]; cn[nc] = fn[m]; nc++;
     }
-    float c0 = fa_cost(uv, v0);
+    float c0 = fa_cost(uv, v0, own);
     bool want = c0 >= 4.0 / 255.0;                       // badly matched
     bool lat = nc > 0 && cn[0] >= 8.0 && cn[0] > n0;    // or the far majority holds another vector
     if (want)  // a bad match also tries its near neighbours' vectors (a small object's motion has few far votes)
@@ -5291,20 +5345,20 @@ vec4 hook() {
     if (nc > 0 && (want || lat)) {
         float rc[8]; float lo = c0, hi = c0;
         bool done = false;
-        rc[0] = fa_cost(uv, cv[0]);
+        rc[0] = fa_cost(uv, cv[0], own);
         if (want) {
-            for (int m = 0; m < nc; m++) { if (m > 0) rc[m] = fa_cost(uv, cv[m]); lo = min(lo, rc[m]); hi = max(hi, rc[m]); }
+            for (int m = 0; m < nc; m++) { if (m > 0) rc[m] = fa_cost(uv, cv[m], own); lo = min(lo, rc[m]); hi = max(hi, rc[m]); }
             want = hi > 1.0 * lo + 1.0 / 255.0;            // a flat patch matches everything alike: nothing to choose
         }
         float c0r = c0; vec2 v0r = v0;
         if (want) {
             int k1 = 0, k2 = -1;                   // the best two raw matches, and the far majority (the first)
             for (int m = 1; m < nc; m++) { if (rc[m] < rc[k1]) { k2 = k1; k1 = m; } else if (k2 < 0 || rc[m] < rc[k2]) k2 = m; }
-            v0r = fa_refine(uv, v0, c0r);  // the texel's own vector, refined alike, is what the others must beat
+            v0r = fa_refine(uv, v0, c0r, own);  // the texel's own vector, refined alike, is what the others must beat
             float cb = 1.0e9; int kb = -1; vec2 rv[8];
             for (int m = 0; m < nc; m++) {
                 rv[m] = cv[m];
-                if (m == 0 || m == k1 || m == k2) rv[m] = fa_refine(uv, cv[m], rc[m]);
+                if (m == 0 || m == k1 || m == k2) rv[m] = fa_refine(uv, cv[m], rc[m], own);
                 if (rc[m] < cb) { cb = rc[m]; kb = m; }
             }
             if (c0r < 0.5 * c0) outv = v0r;
@@ -5321,11 +5375,11 @@ vec4 hook() {
             float co = want ? c0r : c0, cm = rc[0];
             vec2 vo = want ? v0r : v0, vm = cv[0];
             if (cm <= co * 4.0 + 8.0 / 255.0) {                  // else plainly no match (an ordinary moving object)
-                if (!want) vm = fa_refine(uv, vm, cm);
+                if (!want) vm = fa_refine(uv, vm, cm, own);
                 if (cm <= co * (1.0 + 0.5) + 1.0 / 255.0) {
-                    if (!want) vo = fa_refine(uv, vo, co);
+                    if (!want) vo = fa_refine(uv, vo, co, own);
                     if (cm <= co * (1.0 + 0.5) + 1.0 / 255.0 && length(vm - vo) >= 1.5
-                        && fa_cost(uv, 0.5 * (vo + vm)) > 1.5 * max(co, cm) + 1.0 / 255.0) outv = vm;
+                        && fa_cost(uv, 0.5 * (vo + vm), own) > 1.5 * max(co, cm) + 1.0 / 255.0) outv = vm;
                 }
             }
         }
