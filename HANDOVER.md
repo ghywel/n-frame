@@ -40,7 +40,33 @@ sit beside them.
   the warp draws white fragments.
 - **Behind the hair:** the mirror case. Wall frame B shows was hidden in A, and its B->A field is wrong. No earlier
   frame saw it, so it can only be inferred.
-- **Apple's flow:** correct up to the profile in both directions.
+- Apple's flow tracks the wall closer to the profile on this shot. The film's original halfway
+  frames give a direct check when testing with every other source frame removed.
+
+## Native silhouette and camera tracking (1 December)
+
+The two-frame GPU candidate adds the opt-in `NATIVE_SILHOUETTE`, `NATIVE_PAN_TRACK` and
+`NATIVE_LAYER_OWNERSHIP` switches to production plus `HALO_MASK`. The generator command,
+comparisons with the installed Cadence Hybrid and Apple FRC, and regression results are in
+`~/np-scratch-int/n-frame/native-dec/review/RESULTS.txt`. Start with
+`native-layer-ownership-head-normal-speed.mp4` for playback and
+`native-layer-ownership-held.mp4` for the film reference.
+
+On the hardest withheld pairs the previous pan estimator followed the actor in the opposite
+direction to the wall. Verifying its preceding pan against image patches recovers the wall
+motion. Before adding the final visibility pass, the front and rear wall errors on the
+photographed exterior strips were 21.90 and 31.45. Directly sampling the later
+source using the recovered pan gives 5.25 in that strip. The occlusion mask falls below 0.01
+on 91% of it, and the classifier labels 71% of the wall as foreground. The per-pass breakdown
+is in `~/np-scratch-int/n-frame/native-dec-vis/gate-analysis.txt`. The final pass checks
+the colours of the moving layers, protects slow foreground patches and checks shared wall
+patches against both sources. Front/rear Metal error on the 16 photographed instants is
+19.44/27.04, versus production 31.52/31.54 and Apple 18.88/29.47. The protected version
+retained the eye and jaw on frames 109 and 117 where a more aggressive version removed them.
+Across 19 withheld clips it gained 0.047 dB on average. All 290 underwater outputs matched
+the replicated production reference on all three planes. In Cadence's Metal engine on the M5,
+the candidate delivered 140 outputs/s on the 1920×816 pan and 110 on the 1080p barn.
+Both 59.94 fps paced runs met every renderer deadline with two output frames held ahead.
 
 ## Test material
 
@@ -65,13 +91,19 @@ All in `~/np-scratch-int/n-frame/vt/`:
 
 - **`vtflow.m`:** VTOpticalFlow on raw frames. Its output grid is fixed (240x135 for 1080p), in px/8, forward A->B
   and backward B->A, accurate to about 0.04 px on an exact pan.
+  - On the measured 1920×816 input the active area is the top 240×102 cells of the 240×135
+    buffer. Full-resolution pixels map at an eight-pixel pitch on both axes. Normalizing all
+    135 rows to the picture height displaces the head outline. The synthetic two-axis landmark
+    test and corrected adapters are in `~/np-scratch-int/n-frame/native-dec-field/CALIBRATION.md`.
   - `flow/headpan-fwd.f32` and `flow/headpan-bwd.f32` already hold Apple's flow for every pair of `pan.mkv`.
   - `flow/headpan-nframe-AB.npy` and `flow/headpan-nframe-BA.npy` hold n-frame's final fields (half res, px).
 - **`vtinterp.m`:** Apple FRC (Normal / Quality / low-latency) on raw frames.
 - **`corewarp.py`:** n-frame's warp in numpy, driven by either n-frame's or Apple's flow, to separate field errors
   from drawing errors. Apple's flow with one-frame draws is nearly clean on the head.
-- **Not yet tried:** Apple FRC with n-frame's flow (`usePrecomputedFlow`), or n-frame's drawing with Apple's flow
-  inside the shader.
+- Both crossovers have been rendered. On the head, native flow in Apple FRC still leaves
+  fragments. Apple flow in a visibility-aware native warp improves both sides. On the underwater
+  plate, feeding native motion to FRC removes the streaks. Apple's cut still mixes the shots.
+  The corrected comparisons are in `native-dec-field/` and `native-dec-occ/` under the scratch root.
 
 ## OCC_REPAIR (proposed, not adopted)
 

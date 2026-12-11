@@ -31,8 +31,19 @@ switches, in the order they were built up (each needs the ones it names):
                     where the point round-trips (FLOW_H_BA refined without variational passes, to keep 60 fps)
     EDGE_CLAMP      a fused B->A twin's neighbour reads clamped at the frame's edge, as its A->B partner's are
 
+Opt-in diagnostic switches:
+    HALO_MASK       export OCC_MASK for a host that blends reconstructions at competing motion boundaries
+                    (needs PRODUCTION and SYM_WARP)
+    HALO_MASK_VIEW  draw the mask as grayscale for footage comparisons               (needs HALO_MASK)
+
+    NATIVE_SILHOUETTE  reconstruct the foreground edge from the two source frames (needs HALO_MASK and ONE_SIDED)
+
+    NATIVE_PAN_TRACK   verify the preceding pan against patches in this pair (needs NATIVE_SILHOUETTE)
+
+    NATIVE_LAYER_OWNERSHIP  draw background where either source is visible or both agree (needs NATIVE_PAN_TRACK)
+
 THE OUTPUTS.
-    bidirectional.glsl        every switch on: the production shader (Cadence plays it)
+    bidirectional.glsl        the production switches on (Cadence plays it)
     bidirectional-4k.glsl     FAR_ADOPT, ONE_SIDED and SYM_WARP off, then scale_shader.py x2: it holds 60 fps at 4K on
                               an M5, where the full set does not
     tri-, quad-, quintdirectional.glsl
@@ -54,10 +65,15 @@ OUT = ROOT / "shaders"
 sys.path.insert(0, str(HERE))
 import prune_passes  # noqa: E402
 
-SWITCHES = ["PRODUCTION", "WARP_VOTE", "BRANCH_MEMORY", "FAR_ADOPT", "ONE_SIDED", "PROP_SYM", "SEED_SYM", "SUBPEL", "SYM_WARP", "EDGE_CLAMP"]
+PRODUCTION_SWITCHES = ["PRODUCTION", "WARP_VOTE", "BRANCH_MEMORY", "FAR_ADOPT", "ONE_SIDED", "PROP_SYM", "SEED_SYM", "SUBPEL", "SYM_WARP", "EDGE_CLAMP"]
+EXPERIMENTAL_SWITCHES = ["HALO_MASK", "HALO_MASK_VIEW", "NATIVE_SILHOUETTE", "NATIVE_PAN_TRACK", "NATIVE_LAYER_OWNERSHIP"]
+SWITCHES = PRODUCTION_SWITCHES + EXPERIMENTAL_SWITCHES
 NEEDS = {"WARP_VOTE": {"PRODUCTION"}, "BRANCH_MEMORY": {"PRODUCTION"}, "FAR_ADOPT": {"BRANCH_MEMORY"},
-         "ONE_SIDED": {"FAR_ADOPT", "WARP_VOTE"}}
-PRODUCTION = set(SWITCHES)                                       # what Cadence plays
+         "ONE_SIDED": {"FAR_ADOPT", "WARP_VOTE"}, "HALO_MASK": {"PRODUCTION", "SYM_WARP"},
+         "HALO_MASK_VIEW": {"HALO_MASK"}, "NATIVE_SILHOUETTE": {"HALO_MASK", "ONE_SIDED"},
+         "NATIVE_PAN_TRACK": {"NATIVE_SILHOUETTE"},
+         "NATIVE_LAYER_OWNERSHIP": {"NATIVE_PAN_TRACK"}}
+PRODUCTION = set(PRODUCTION_SWITCHES)                           # what Cadence plays
 PRODUCTION_4K = PRODUCTION - {"FAR_ADOPT", "ONE_SIDED", "SYM_WARP"}  # each of the three takes it past real time at 4K
 MULTIFRAME = {"tridirectional": "gen_tridirectional.py", "quaddirectional": "gen_quaddirectional.py",
               "quintdirectional": "gen_quintdirectional.py"}
@@ -78,6 +94,8 @@ def render(text, on):
     for s in on:
         missing = NEEDS.get(s, set()) - set(on)
         assert not missing, f"{s} needs {sorted(missing)}"
+    if "NATIVE_SILHOUETTE" in on and "HALO_MASK_VIEW" in on:
+        raise ValueError("choose either the silhouette draw or the mask view")
     out, stack = [], []
     for line in expand(text).splitlines(keepends=True):
         m = FENCE.fullmatch(line)
@@ -95,7 +113,7 @@ def render(text, on):
 
 
 def header(on, note, pruned=True):
-    off = [s for s in SWITCHES if s not in on]
+    off = [s for s in PRODUCTION_SWITCHES if s not in on]
     return ("// =====================================================================\n"
             "// GENERATED FILE -- DO NOT EDIT. Made by interpolation/n-directional/generators/generate.py from\n"
             "// source/bidirectional.glsl; edit the source and regenerate.\n"

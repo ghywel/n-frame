@@ -6246,8 +6246,656 @@ vec4 hook() {
 //#endif
 //#endif
 //#endif
+//#if HALO_MASK
 //!HOOK FRAME_MIX
 //!BIND HOOKED
+//!BIND FLOW_H_AB
+//!BIND FLOW_H_BA
+//!BIND GLOBAL_SHIFT
+//#if NATIVE_PAN_TRACK
+//!SAVE CAMERA_SEED
+//#else
+//!SAVE OCC_SCENE_PAN
+//#endif
+//!WIDTH 1
+//!HEIGHT 1
+//!COMPONENTS 3
+//!DESC [halo] dominant fast motion supported by both directions
+// Sample the flow in both directions to verify a fast pan. The mode of the finer vectors supplies the pan
+// direction. When the coarse search drops its estimate, require more agreeing samples. .z is the confidence.
+float occ_span(vec2 v) { return max(abs(v.x), abs(v.y)); }
+vec4 hook() {
+    vec2 prior = GLOBAL_SHIFT_tex(vec2(0.5)).xy * 16.0;
+    bool coarse_pan = occ_span(prior) >= 17.0;
+    vec2 v[96];
+    int count = 0;
+    for (int j = 0; j < 8; j++) for (int i = 0; i < 12; i++) {
+        vec2 p = vec2(0.09) + ((vec2(float(i), float(j)) + 0.5) / vec2(12.0, 8.0)) * 0.82;
+        vec2 f = FLOW_H_AB_tex(p).xy * 2.0;
+        vec2 q = p + f * HOOKED_pt;
+        if (occ_span(f) < 26.0 || (coarse_pan && occ_span(f - prior) > 110.0)) continue;
+        if (occ_span(f + FLOW_H_BA_tex(q).xy * 2.0) < 4.0) v[count++] = f;
+    }
+    vec2 best = prior;
+    int support = 0;
+    for (int i = 0; i < count; i++) {
+        vec2 sum = vec2(0.0);
+        int n = 0;
+        for (int j = 0; j < count; j++) {
+            if (occ_span(v[i] - v[j]) > 8.0) continue;
+            sum += v[j];
+            n++;
+        }
+        if (n > support) {
+            support = n;
+            best = sum / float(n);
+        }
+    }
+    float confidence = smoothstep(coarse_pan ? 9.0 : 17.0, coarse_pan ? 20.0 : 29.0, float(support));
+    return vec4(best, confidence, 0.0);
+}
+
+//#if NATIVE_PAN_TRACK
+//!TEXTURE PAN_TRACK_HISTORY
+//!SIZE 1 1
+//!FORMAT rgba32f
+//!STORAGE
+
+//!HOOK FRAME_MIX
+//!BIND HOOKED
+//!BIND LUMA_A_Q
+//!BIND LUMA_B_Q
+//!BIND FLOW_H_AB
+//!BIND CAMERA_SEED
+//!BIND PAN_TRACK_HISTORY
+//!SAVE PAN_TRACK_TILES
+//!WIDTH 16
+//!HEIGHT 10
+//!COMPONENTS 4
+//!DESC [layers] verify the preceding camera motion against distributed image patches
+// Each textured cell of a 16 x 10 grid verifies the previous A-to-B pan against this pair. The 13-tap
+// luma error is expressed in 8-bit codes; displacements and the search step are
+// full-resolution source pixels. Valid tiles store (.xy = displacement, .z = 1).
+float pan_patch_error(float sourcePatch[13], vec2 tileCenter, vec2 motionPixels) {
+    float absoluteError = 0.0;
+    int tap = 0;
+    for (int j = -2; j <= 2; j++)
+        for (int i = -2; i <= 2; i++) {
+            if ((i + j) % 2 != 0)
+                continue;
+            vec2 sampleUV = tileCenter + (motionPixels + vec2(i, j) * 8.0) * HOOKED_pt;
+            absoluteError += abs(sourcePatch[tap++] - LUMA_B_Q_tex(sampleUV).r);
+        }
+    return absoluteError * (255.0 / 13.0);
+}
+vec4 hook() {
+    vec4 previousPan = imageLoad(PAN_TRACK_HISTORY, ivec2(0));
+    if (previousPan.z < 0.08 || length(previousPan.xy) < 34.0)
+        return vec4(0);
+    vec3 currentSeed = CAMERA_SEED_tex(vec2(0.5)).xyz;
+    if (currentSeed.z > 0.85 && length(currentSeed.xy - previousPan.xy) < 16.0)
+        return vec4(0);
+    vec2 tileCenter = vec2(0.04) + 0.92 * HOOKED_pos;
+    vec2 projectedCenter = tileCenter + previousPan.xy * HOOKED_pt;
+    if (any(lessThan(projectedCenter, 0.025 * vec2(1))) || any(greaterThan(projectedCenter, 0.975 * vec2(1))))
+        return vec4(0);
+    float sourcePatch[13];
+    int tap = 0;
+    float minLuma = 1.0, maxLuma = 0.0;
+    for (int j = -2; j <= 2; j++)
+        for (int i = -2; i <= 2; i++) {
+            if ((i + j) % 2 != 0)
+                continue;
+            float value = LUMA_A_Q_tex(tileCenter + vec2(i, j) * 8.0 * HOOKED_pt).r;
+            sourcePatch[tap++] = value;
+            minLuma = min(minLuma, value);
+            maxLuma = max(maxLuma, value);
+        }
+    if (maxLuma - minLuma < 0.05)
+        return vec4(0);
+    // Compare the tracked patch with the native flow and zero-motion alternatives.
+    float flowError = pan_patch_error(sourcePatch, tileCenter, FLOW_H_AB_tex(tileCenter).xy * 2.0);
+    float stationaryError = pan_patch_error(sourcePatch, tileCenter, vec2(0));
+    float bestCost = 1.e5;
+    vec2 motionPixels = previousPan.xy;
+    for (int j = -3; j <= 3; j++)
+        for (int i = -3; i <= 3; i++) {
+            vec2 offsetPixels = vec2(i, j) * 4.0;
+            vec2 candidateMotion = previousPan.xy + offsetPixels;
+            float cost =
+                pan_patch_error(sourcePatch, tileCenter, candidateMotion) + 0.045 * length(offsetPixels);
+            if (cost < bestCost) {
+                bestCost = cost;
+                motionPixels = candidateMotion;
+            }
+        }
+    if (bestCost > 16.0 || bestCost > flowError + 7.0 || stationaryError < bestCost + 1.5)
+        return vec4(0);
+    return vec4(motionPixels, 1.0, 0.0);
+}
+
+//!HOOK FRAME_MIX
+//!BIND HOOKED
+//!BIND CAMERA_SEED
+//!BIND PAN_TRACK_TILES
+//!BIND PAN_TRACK_HISTORY
+//!BIND SCENE_DIFF
+//!BIND SCENE_RES
+//!SAVE OCC_SCENE_PAN
+//!WIDTH 1
+//!HEIGHT 1
+//!COMPONENTS 3
+//!DESC [layers] retain a fast camera layer only while both images corroborate it
+// The history stores motion in full-resolution pixels (.xy), confidence in [0,1]
+// (.z), and an initialization flag (.w). Repeated draws of a source pair reuse it.
+// A cut clears the motion and confidence; a new shot must supply a fresh seed.
+vec4 hook() {
+    vec4 previousPan = imageLoad(PAN_TRACK_HISTORY, ivec2(0));
+    if (!pair_changed && previousPan.w > 0.5)
+        return previousPan;
+    vec3 cameraPan = CAMERA_SEED_tex(vec2(.5)).xyz;
+    vec2 sceneResidual = SCENE_RES_tex(vec2(.5)).rg;
+    if (SCENE_DIFF_tex(vec2(.5)).r > .125 && sceneResidual.r > .30 * sceneResidual.g) {
+        cameraPan = vec3(0.0);
+    } else if (previousPan.z > .08 && length(previousPan.xy) > 34.0 &&
+               (cameraPan.z < .85 || length(cameraPan.xy - previousPan.xy) > 16.0)) {
+        vec2 tileMotions[160];
+        int validTileCount = 0;
+        for (int j = 0; j < 10; j++)
+            for (int i = 0; i < 16; i++) {
+                vec3 tile = texelFetch(PAN_TRACK_TILES_raw, ivec2(i, j), 0).xyz;
+                if (tile.z > 0.5)
+                    tileMotions[validTileCount++] = tile.xy;
+            }
+        // Find the most-supported displacement within a six-pixel radius.
+        int mostVotes = 0;
+        vec2 consensusMotion = previousPan.xy;
+        for (int k = 0; k < validTileCount; k++) {
+            vec2 motionSum = vec2(0);
+            int clusterVotes = 0;
+            for (int j = 0; j < validTileCount; j++) {
+                if (length(tileMotions[k] - tileMotions[j]) > 6.0)
+                    continue;
+                motionSum += tileMotions[j];
+                clusterVotes++;
+            }
+            if (clusterVotes > mostVotes) {
+                mostVotes = clusterVotes;
+                consensusMotion = motionSum / float(clusterVotes);
+            }
+        }
+        // Accept a cluster with at least seven tiles and one third of the eligible tiles.
+        if (mostVotes >= 7 && mostVotes * 3 >= validTileCount) {
+            if (length(cameraPan.xy - consensusMotion) > 14.0 || cameraPan.z < 0.55)
+                cameraPan = vec3(consensusMotion, mix(0.55, 1.0, smoothstep(7.0, 18.0, float(mostVotes))));
+        }
+    }
+    vec4 history = vec4(cameraPan, 1.0);
+    imageStore(PAN_TRACK_HISTORY, ivec2(0), history);
+    return history;
+}
+//#endif
+//!HOOK FRAME_MIX
+//!BIND HOOKED
+//!BIND OCC_SCENE_PAN
+//!BIND FLOW_H_AB
+//!BIND FLOW_H_BA
+//!BIND SCENE_DIFF
+//!BIND SCENE_RES
+//!SAVE OCC_MASK
+//!WIDTH HOOKED.w 4 /
+//!HEIGHT HOOKED.h 4 /
+//!COMPONENTS 1
+//!DESC [halo] neighbourhoods with competing round-tripping motions during a fast pan
+// Each output texel needs evidence for two different motions nearby: dominant pan motion and independently
+// moving foreground. The search reaches further along the pan, where a covered or revealed surface can land.
+// A playback host may use this mask to blend in an alternate reconstruction around the motion boundary.
+float occ_span(vec2 v) { return max(abs(v.x), abs(v.y)); }
+vec4 hook() {
+    vec3 scene = OCC_SCENE_PAN_tex(vec2(0.5)).xyz;
+    vec2 cut = SCENE_RES_tex(vec2(0.5)).rg;
+    if (scene.z < 0.25 || cut.r > 0.055 || (SCENE_DIFF_tex(vec2(0.5)).r > 0.125 && cut.r > 0.3 * cut.g)) return vec4(0);
+    vec2 p = HOOKED_pos;
+    float speed = length(scene.xy);
+    vec2 axis = scene.xy / speed, normal = vec2(-axis.y, axis.x);
+    float reach = min(128.0, 28.0 + speed);
+    // The alternate warp can pull a matte or a frame edge into the picture. Fade out where the pan's
+    // neighbourhood crosses those edges. A horizontal pan can still repair a silhouette at the top or bottom.
+    vec2 edge_distance = min(p, 1.0 - p) * HOOKED_size;
+    vec2 relative_edge = edge_distance / max(vec2(1.0), abs(axis) * reach);
+    float interior = smoothstep(0.8, 1.6, min(relative_edge.x, relative_edge.y));
+    if (interior <= 0.0) return vec4(0);
+    float bg = 0.0, fg = 0.0;
+    for (int j = -2; j <= 2; j++) for (int i = -4; i <= 4; i++) {
+        vec2 offset = vec2(float(i), float(j) * 1.15) * reach * 0.25;
+        vec2 q = p + (axis * offset.x + normal * offset.y) * HOOKED_pt;
+        if (any(lessThanEqual(q, vec2(0))) || any(greaterThanEqual(q, vec2(1)))) continue;
+        float w = 1.0 - smoothstep(reach * 0.69, reach * 1.25, length(offset));
+        vec2 fa = FLOW_H_AB_tex(q).xy * 2.0, fb = -FLOW_H_BA_tex(q).xy * 2.0;
+        vec2 ta = q + fa * HOOKED_pt, tb = q - fb * HOOKED_pt;
+        if (occ_span(fa - scene.xy) < 12.0 && occ_span(fa + FLOW_H_BA_tex(ta).xy * 2.0) < 7.0)
+            bg = max(bg, w);
+        if (occ_span(fb - scene.xy) < 12.0 && occ_span(fb - FLOW_H_AB_tex(tb).xy * 2.0) < 7.0)
+            bg = max(bg, w);
+        if (occ_span(fa - scene.xy) > 24.0 && length(fa) < speed * 0.92 && occ_span(fa + FLOW_H_BA_tex(ta).xy * 2.0) < 8.0)
+            fg = max(fg, w);
+        if (occ_span(fb - scene.xy) > 24.0 && length(fb) < speed * 0.92 && occ_span(fb - FLOW_H_AB_tex(tb).xy * 2.0) < 8.0)
+            fg = max(fg, w);
+    }
+    return vec4(interior * smoothstep(0.12, 0.70, min(bg, fg)));
+}
+//#endif
+//#if NATIVE_SILHOUETTE
+//!HOOK FRAME_MIX
+//!BIND HOOKED
+//!BIND FLOW_H_AB
+//!BIND FLOW_H_BA
+//!BIND OCC_SCENE_PAN
+//!SAVE LAYER_MODELS
+//!WIDTH HOOKED.w 8 /
+//!HEIGHT HOOKED.h 8 /
+//!COMPONENTS 4
+//!DESC [layers] local foreground and background motion proposals
+// Read the two flows at corresponding source points. Among round-tripping samples,
+// the coarse tile fits the panning background and the slower foreground independently.
+// Store both A-to-B velocities in full-resolution pixels, foreground in .xy and background in .zw.
+// If no foreground sample qualifies, identical vectors disable the later silhouette draw.
+vec4 hook() {
+    vec3 pan = OCC_SCENE_PAN_tex(vec2(0.5)).xyz;
+    if (pan.z < 0.25)
+        return vec4(0);
+    vec2 uv = HOOKED_pos;
+    vec2 backgroundSum = vec2(0), foregroundSum = vec2(0);
+    float backgroundWeight = 0.0, foregroundWeight = 0.0;
+    vec2 panDirection = normalize(pan.xy);
+    vec2 perpendicular = vec2(-panDirection.y, panDirection.x);
+    float reach = clamp(length(pan.xy), 42.0, 125.0);
+    vec2 foregroundSeed = vec2(0);
+    float bestSeedCost = 1e6;
+    for (int j = -2; j <= 2; j++)
+        for (int i = -3; i <= 3; i++) {
+            vec2 offset = (float(i) * panDirection + float(j) * perpendicular) * reach / 3.0;
+            vec2 neighbor = clamp(uv + offset * HOOKED_pt, vec2(0), vec2(1));
+            vec2 forwardPixels = FLOW_H_AB_tex(neighbor).xy * 2.0;
+            vec2 reversePixels = FLOW_H_BA_tex(neighbor + forwardPixels * HOOKED_pt).xy * 2.0;
+            if (length(forwardPixels + reversePixels) > 5.0)
+                continue;
+            float weight = 1.0 / (1.0 + dot(offset, offset) / 900.0);
+            if (length(forwardPixels - pan.xy) < max(12.0, 0.18 * length(pan.xy))) {
+                backgroundSum += weight * forwardPixels;
+                backgroundWeight += weight;
+            } else if (length(forwardPixels) < 0.8 * length(pan.xy) &&
+                       length(forwardPixels - pan.xy) > 25.0) {
+                float seedCost = length(offset) + 0.3 * length(forwardPixels);
+                if (seedCost < bestSeedCost) {
+                    bestSeedCost = seedCost;
+                    foregroundSeed = forwardPixels;
+                }
+                foregroundSum += forwardPixels * weight;
+                foregroundWeight += weight;
+            }
+        }
+    vec2 background = backgroundWeight > 0.03 ? backgroundSum / backgroundWeight : pan.xy;
+    if (foregroundWeight < 0.03)
+        return vec4(background, background);
+    foregroundSum /= foregroundWeight;
+    if (length(foregroundSum - foregroundSeed) > 5.0)
+        foregroundSum = foregroundSeed;
+    return vec4(foregroundSum, background);
+}
+
+//!HOOK FRAME_MIX
+//!BIND HOOKED
+//!BIND LAYER_MODELS
+//!BIND OS_CA
+//!BIND OS_CB
+//!BIND FLOW_H_AB
+//!BIND FLOW_H_BA
+//!SAVE LAYER_EVIDENCE
+//!WIDTH HOOKED.w 2 /
+//!HEIGHT HOOKED.h 2 /
+//!COMPONENTS 1
+//!DESC [layers] paired silhouette evidence in the foreground coordinate system
+// Estimate foreground coverage at an A-frame point. Compare a 3 x 3 patch
+// projected with the foreground vector to both possible background matches.
+// The error is the average absolute RGB difference in 8-bit code values.
+float sourceColorError(vec2 sourceA, vec2 sourceB) {
+    vec3 diff = abs(OS_CA_tex(sourceA).rgb - OS_CB_tex(sourceB).rgb);
+    return dot(diff, vec3(85.0));
+}
+vec4 hook() {
+    vec2 position = HOOKED_pos;
+    vec4 motions = LAYER_MODELS_tex(position);
+    if (length(motions.zw) < 17.0 || length(motions.xy - motions.zw) < 20.0)
+        return vec4(0);
+    vec2 foregroundUV = motions.xy * HOOKED_pt, backgroundUV = motions.zw * HOOKED_pt;
+    vec2 sourceB = position + foregroundUV;
+    float foregroundError = 0.0, backgroundErrorA = 0.0, backgroundErrorB = 0.0;
+    for (int j = -1; j <= 1; j++)
+        for (int i = -1; i <= 1; i++) {
+            vec2 sourceA = position + vec2(float(i), float(j)) * HOOKED_pt * 2.0;
+            foregroundError += sourceColorError(sourceA, sourceA + foregroundUV);
+            backgroundErrorA += sourceColorError(sourceA, sourceA + backgroundUV);
+            backgroundErrorB +=
+                sourceColorError(sourceA + foregroundUV - backgroundUV, sourceA + foregroundUV);
+        }
+    foregroundError /= 9.0;
+    backgroundErrorA /= 9.0;
+    backgroundErrorB /= 9.0;
+    vec2 forwardPixels = FLOW_H_AB_tex(position).xy * 2.0, reversePixels = -FLOW_H_BA_tex(sourceB).xy * 2.0;
+    float foregroundSupport =
+        (1.0 -
+         smoothstep(3.0, 10.0, max(length(forwardPixels - motions.xy), length(reversePixels - motions.xy))));
+    float backgroundSupport =
+        1.0 -
+        smoothstep(4.0, 12.0, min(length(forwardPixels - motions.zw), length(reversePixels - motions.zw)));
+    // A foreground point stays visible in both frames. Background points can lose either match.
+    float advantage = min(backgroundErrorA, backgroundErrorB) - foregroundError;
+    float foregroundProbability =
+        smoothstep(-4.0, 4.0, advantage + 4.0 * foregroundSupport - 4.0 * backgroundSupport - 1.0);
+    return vec4(foregroundProbability);
+}
+
+//!HOOK FRAME_MIX
+//!BIND HOOKED
+//!BIND LAYER_MODELS
+//!BIND LAYER_EVIDENCE
+//!SAVE LAYER_OWNER
+//!WIDTH HOOKED.w 2 /
+//!HEIGHT HOOKED.h 2 /
+//!COMPONENTS 1
+//!DESC [layers] resolve a continuous silhouette across a local motion boundary
+// Fit one boundary across a 73-pixel line in A-frame coordinates. Each sample votes
+// for foreground or background. The prefix extrema score both possible foreground
+// directions and every split point, including a line with no transition.
+vec4 hook() {
+    vec2 position = HOOKED_pos;
+    vec4 motions = LAYER_MODELS_tex(position);
+    vec2 relativeMotion = motions.zw - motions.xy;
+    if (length(relativeMotion) < 18.0)
+        return vec4(0);
+    vec2 alongMotion = normalize(relativeMotion) * HOOKED_pt;
+    vec2 acrossMotion = normalize(vec2(-relativeMotion.y, relativeMotion.x)) * HOOKED_pt;
+    float prefix = 0.0, leftMaximum = 0.0, leftMinimum = 0.0;
+    float rightMaximum = -1000.0, rightMinimum = 1000.0;
+    for (int i = -12; i <= 12; i++) {
+        vec2 samplePosition = position + alongMotion * (float(i) * 3.0);
+        float evidence = (LAYER_EVIDENCE_tex(samplePosition).r * 2.0 +
+                          LAYER_EVIDENCE_tex(samplePosition + acrossMotion * 3.0).r +
+                          LAYER_EVIDENCE_tex(samplePosition - acrossMotion * 3.0).r) *
+                         0.25;
+        prefix += 2.0 * evidence - 1.0;
+        // Score both possible edge orientations, keeping the best split on each side of the centre.
+        if (i < 0) {
+            leftMaximum = max(prefix, leftMaximum);
+            leftMinimum = min(prefix, leftMinimum);
+        } else {
+            rightMaximum = max(prefix, rightMaximum);
+            rightMinimum = min(prefix, rightMinimum);
+        }
+    }
+    float foregroundScore = max(2.0 * rightMaximum - prefix, prefix - 2.0 * leftMinimum);
+    float backgroundScore = max(2.0 * leftMaximum - prefix, prefix - 2.0 * rightMinimum);
+    return vec4(smoothstep(-0.8, 0.8, foregroundScore - backgroundScore));
+}
+//#endif
+//#if NATIVE_LAYER_OWNERSHIP
+//!HOOK FRAME_MIX
+//!BIND HOOKED
+//!BIND OS_CA
+//!BIND OS_CB
+//!BIND LAYER_MODELS
+//!BIND OCC_SCENE_PAN
+//!BIND SCENE_RES
+//!BIND FLOW_H_AB
+//!BIND FLOW_H_BA
+//!SAVE CAMERA_REVEAL
+//!WIDTH HOOKED.w 4 /
+//!HEIGHT HOOKED.h 4 /
+//!COMPONENTS 4
+//!DESC [layers] identify background visible at only one source endpoint
+float colour_error(vec3 sourceA, vec3 sourceB) {
+    return min(35.0, dot(abs(sourceA - sourceB), vec3(85.0)));
+}
+float surface_distance(vec3 x, vec3 y) {
+    vec3 d = x - y;
+    float lum = dot(d, vec3(.25, .5, .25));
+    return 255.0 * (abs(lum) * 0.38 + length(d - vec3(lum)) * 1.2);
+}
+vec4 sample_a(bool reverse, vec2 position) {
+    return reverse ? OS_CB_tex(position) : OS_CA_tex(position);
+}
+vec4 sample_b(bool reverse, vec2 position) {
+    return reverse ? OS_CA_tex(position) : OS_CB_tex(position);
+}
+float visible_background(vec2 position, vec2 camera, vec2 foregroundPixels, bool reverse) {
+    float phase = reverse ? 1.0 - mix_t : mix_t;
+    vec2 motionDifference = camera - foregroundPixels;
+    float separation = length(motionDifference);
+    float swept = min(phase, 1.0 - phase) * separation;
+    if (swept < 38.0 || separation > 280.0)
+        return 0.0;
+    vec2 backgroundUV = camera * HOOKED_pt, foregroundUV = foregroundPixels * HOOKED_pt;
+    vec2 foregroundA = position - phase * foregroundUV;
+    vec2 transverseUV = normalize(vec2(-motionDifference.y, motionDifference.x)) * HOOKED_pt;
+    vec3 candidateA = sample_a(reverse, position - phase * backgroundUV).rgb,
+         candidateB = sample_b(reverse, position + (1.0 - phase) * backgroundUV).rgb;
+    vec3 midpointA = sample_a(reverse, foregroundA).rgb,
+         midpointB = sample_b(reverse, foregroundA + foregroundUV).rgb;
+    // Collect separate palettes for the moving foreground and panning background.
+    // Each colour must match a patch in the other frame on that surface's trajectory.
+    // The four distances correspond to the two background and two foreground endpoints.
+    vec4 foregroundDistances = vec4(120.), backgroundDistances = vec4(120.);
+    float foregroundCount = 0.0, backgroundCount = 0.0, foregroundVotes = 0.0, backgroundVotes = 0.0;
+    for (int i = 1; i <= 9; i++)
+        for (int j = -1; j <= 1; j++) {
+            float distancePixels = separation * (0.21 + float(i) * 0.16);
+            vec2 offsetUV = distancePixels * normalize(motionDifference) * HOOKED_pt;
+            vec2 samplePosition = foregroundA - offsetUV + transverseUV * float(j) * 8.;
+            vec3 sampleA = sample_a(reverse, samplePosition).rgb,
+                 sampleB = sample_b(reverse, samplePosition + foregroundUV).rgb;
+            float patchError = colour_error(sampleA, sampleB);
+            if (patchError < 12.) {
+                vec3 sampleColour = .5 * (sampleA + sampleB);
+                foregroundDistances =
+                    min(foregroundDistances, vec4(surface_distance(candidateA, sampleColour),
+                                                  surface_distance(candidateB, sampleColour),
+                                                  surface_distance(midpointA, sampleColour),
+                                                  surface_distance(midpointB, sampleColour)));
+                foregroundCount += 1.0;
+                foregroundVotes += smoothstep(
+                    2.0, 10.0,
+                    colour_error(sampleA, sample_b(reverse, samplePosition + backgroundUV).rgb) - patchError);
+            }
+            samplePosition = foregroundA + offsetUV + transverseUV * float(j) * 8.;
+            sampleA = sample_a(reverse, samplePosition).rgb;
+            sampleB = sample_b(reverse, samplePosition + backgroundUV).rgb;
+            patchError = colour_error(sampleA, sampleB);
+            if (patchError < 12.) {
+                vec3 sampleColour = .5 * (sampleA + sampleB);
+                backgroundDistances =
+                    min(backgroundDistances, vec4(surface_distance(candidateA, sampleColour),
+                                                  surface_distance(candidateB, sampleColour),
+                                                  surface_distance(midpointA, sampleColour),
+                                                  surface_distance(midpointB, sampleColour)));
+                backgroundCount += 1.;
+                backgroundVotes += smoothstep(
+                    2.0, 10.0,
+                    colour_error(sampleA, sample_b(reverse, samplePosition + foregroundUV).rgb) - patchError);
+            }
+        }
+    // A valid reveal has foreground at the hidden endpoint, background at the visible
+    // endpoint, and background at this midpoint under both foreground projections.
+    float support = smoothstep(2.0, 6.0, min(foregroundCount, backgroundCount)) *
+                    smoothstep(1.0, 4.5, min(foregroundVotes, backgroundVotes));
+    float endpointMatch = smoothstep(0.0, 5.0, backgroundDistances.x - foregroundDistances.x) *
+                          smoothstep(0.0, 5.0, foregroundDistances.y - backgroundDistances.y);
+    vec2 backgroundAdvantage = foregroundDistances.zw - backgroundDistances.zw;
+    float midpointMatch = smoothstep(-3.0, 3.0, min(backgroundAdvantage.x, backgroundAdvantage.y)) *
+                          smoothstep(0., 6., max(backgroundAdvantage.x, backgroundAdvantage.y));
+    return support * endpointMatch * midpointMatch * smoothstep(38.0, 48.0, swept);
+}
+// If any slow trajectory aligns the actual two source patches, the shorter foreground
+// motion can explain this midpoint. It is unsafe to replace it with a distant wall.
+float foreground_patch_error(vec2 position, vec2 motionPixels) {
+    vec2 foregroundUV = motionPixels * HOOKED_pt;
+    vec2 sourceA = position - mix_t * foregroundUV, sourceB = position + (1.0 - mix_t) * foregroundUV;
+    float total = 0.;
+    for (int y = -1; y <= 1; y++)
+        for (int x = -1; x <= 1; x++) {
+            vec2 samplePosition = vec2(x, y) * HOOKED_pt * 4.;
+            vec3 colourA = OS_CA_tex(sourceA + samplePosition).rgb,
+                 colourB = OS_CB_tex(sourceB + samplePosition).rgb;
+            total += min(45., dot(abs(colourA - colourB), vec3(85.)));
+        }
+    return total / 9.;
+}
+float foreground_mismatch(vec2 position, vec2 pan, vec2 initial) {
+    vec2 candidateA = FLOW_H_AB_tex(position).xy * 2., candidateB = -FLOW_H_BA_tex(position).xy * 2.;
+    candidateA = FLOW_H_AB_tex(position - mix_t * candidateA * HOOKED_pt).xy * 2.;
+    candidateB = -FLOW_H_BA_tex(position + (1. - mix_t) * candidateB * HOOKED_pt).xy * 2.;
+    vec2 foregroundSeed = vec2(0);
+    float bestError = foreground_patch_error(position, foregroundSeed);
+    for (int i = 0; i < 3; i++) {
+        vec2 motionPixels = i == 0 ? initial : (i == 1 ? candidateA : candidateB);
+        if (length(motionPixels - pan) < 40.)
+            continue;
+        float cost = foreground_patch_error(position, motionPixels);
+        if (cost < bestError) {
+            bestError = cost;
+            foregroundSeed = motionPixels;
+        }
+    }
+    if (bestError < 3.)
+        return 0.;
+    vec2 panDirection = normalize(pan), perpendicular = vec2(-panDirection.y, panDirection.x);
+    for (int j = -1; j <= 1; j++)
+        for (int i = -4; i <= 4; i++) {
+            vec2 motionPixels = foregroundSeed + panDirection * float(i) * 4. + perpendicular * float(j) * 4.;
+            if (length(motionPixels - pan) < 36.)
+                continue;
+            bestError = min(bestError, foreground_patch_error(position, motionPixels));
+        }
+    return smoothstep(3., 10., bestError);
+}
+// Confirm the proposed background colour is locally consistent in both source images.
+vec2 colour_chroma(vec3 sampleA) {
+    return 255. * vec2(sampleA.r - sampleA.g, sampleA.b - sampleA.g);
+}
+float background_chroma_agreement(vec2 position, vec2 foregroundPixels, vec3 wall) {
+    vec2 wallChroma = colour_chroma(wall), motion = foregroundPixels * HOOKED_pt;
+    vec2 sourceA = position - mix_t * motion, sourceB = position + (1.0 - mix_t) * motion;
+    float errorA = 0., errorB = 0.;
+    for (int j = -1; j <= 1; j++)
+        for (int i = -1; i <= 1; i++) {
+            vec2 stepv = vec2(i, j) * HOOKED_pt * 5.;
+            errorA += min(45., length(colour_chroma(OS_CA_tex(sourceA + stepv).rgb) - wallChroma));
+            errorB += min(45., length(colour_chroma(OS_CB_tex(sourceB + stepv).rgb) - wallChroma));
+        }
+    return 1.0 - smoothstep(5., 13., max(errorA, errorB) / 9.);
+}
+vec4 hook() {
+    vec3 scene = OCC_SCENE_PAN_tex(vec2(0.5)).xyz;
+    float phase = min(mix_t, 1.0 - mix_t);
+    // In narrow sweeps, a pair of endpoint samples cannot isolate two surfaces.
+    float confidence = smoothstep(36.0, 45.0, phase * length(scene.xy)) * smoothstep(.60, .82, scene.z);
+    float residual = SCENE_RES_tex(vec2(.5)).r;
+    confidence *= 1.0 - smoothstep(.050, .075, residual);
+    if (confidence < .001)
+        return vec4(0.0);
+    vec2 position = HOOKED_pos, motion = scene.xy * HOOKED_pt;
+    if (any(lessThan(position, vec2(0.02))) || any(greaterThan(position, vec2(0.98))))
+        return vec4(0.0);
+    float colourGap = colour_error(OS_CA_tex(position - mix_t * motion).rgb,
+                                   OS_CB_tex(position + (1.0 - mix_t) * motion).rgb);
+    if (colourGap < 2.2)
+        return vec4(0.0);
+    vec2 foregroundWhenBVisible = LAYER_MODELS_tex(position - .70 * motion).xy;
+    vec2 foregroundWhenAVisible = LAYER_MODELS_tex(position + .70 * motion).xy;
+    if (length(foregroundWhenBVisible - scene.xy) < 24.0)
+        foregroundWhenBVisible = vec2(0);
+    if (length(foregroundWhenAVisible - scene.xy) < 24.0)
+        foregroundWhenAVisible = vec2(0);
+    // Reverse time to test the other silhouette edge. Accept only the excess
+    // evidence for one endpoint. Save the physical foreground velocity in .zw.
+    float visibleInB = visible_background(position, scene.xy, foregroundWhenBVisible, false);
+    float visibleInA = visible_background(position, -scene.xy, -foregroundWhenAVisible, true);
+    float weight = (visibleInB - visibleInA) * smoothstep(2., 7., colourGap) * confidence;
+    if (abs(weight) > .001) {
+        vec2 foregroundPixels = weight >= 0. ? foregroundWhenBVisible : foregroundWhenAVisible;
+        vec3 wall = weight > 0. ? OS_CB_tex(position + (1. - mix_t) * motion).rgb
+                                : OS_CA_tex(position - mix_t * motion).rgb;
+        float supportsColour = background_chroma_agreement(position, foregroundPixels, wall);
+        // A similar slow-motion patch is relevant when it also carries foreground chroma.
+        float unmatched = foreground_mismatch(position, scene.xy, foregroundPixels);
+        weight *= max(unmatched, supportsColour);
+    }
+    return vec4(max(0., weight), max(0., -weight),
+                weight >= 0. ? foregroundWhenBVisible : foregroundWhenAVisible);
+}
+
+//!HOOK FRAME_MIX
+//!BIND HOOKED
+//!BIND OS_CA
+//!BIND OS_CB
+//!BIND LAYER_MODELS
+//!BIND OCC_SCENE_PAN
+//!BIND SCENE_RES
+//!BIND SCENE_DIFF
+//!SAVE CAMERA_MATCH
+//!WIDTH HOOKED.w 4 /
+//!HEIGHT HOOKED.h 4 /
+//!COMPONENTS 1
+//!DESC compare a camera-aligned patch in both sources before redrawing a shared surface
+float shared_patch_error(vec3 colorA, vec3 colorB) { return min(55., dot(abs(colorA - colorB), vec3(85.))); }
+vec4 hook() {
+    vec2 position = HOOKED_pos;
+    vec3 camera = OCC_SCENE_PAN_tex(vec2(.5)).xyz;
+    vec2 sceneResidual = SCENE_RES_tex(vec2(.5)).rg;
+    float sweptPixels = min(mix_t, 1. - mix_t) * length(camera.xy);
+    if (camera.z < .60 || sweptPixels < 30. || sceneResidual.r > .055 ||
+        (SCENE_DIFF_tex(vec2(.5)).r > .125 && sceneResidual.r > .30 * sceneResidual.g))
+        return vec4(0.);
+    // Keep the camera-shifted 3 x 3 patch inside both frames.
+    vec2 clearance =
+        min(position, 1. - position) * HOOKED_size - abs(camera.xy) * max(mix_t, 1. - mix_t) - vec2(12.);
+    if (min(clearance.x, clearance.y) < 0.)
+        return vec4(0.);
+    vec2 cameraUV = camera.xy * HOOKED_pt, foregroundUV = LAYER_MODELS_tex(position).xy * HOOKED_pt;
+    if (length((foregroundUV - cameraUV) / HOOKED_pt) < 20.)
+        foregroundUV = vec2(0.);
+    float cameraError = 0., unwarpedError = 0., foregroundError = 0.;
+    for (int j = -1; j <= 1; j++)
+        for (int i = -1; i <= 1; i++) {
+            vec2 patchPosition = position + vec2(i, j) * 5. * HOOKED_pt;
+            cameraError += shared_patch_error(OS_CA_tex(patchPosition - mix_t * cameraUV).rgb,
+                                              OS_CB_tex(patchPosition + (1. - mix_t) * cameraUV).rgb);
+            foregroundError += shared_patch_error(OS_CA_tex(patchPosition - mix_t * foregroundUV).rgb,
+                                                  OS_CB_tex(patchPosition + (1. - mix_t) * foregroundUV).rgb);
+            unwarpedError += shared_patch_error(OS_CA_tex(patchPosition).rgb, OS_CB_tex(patchPosition).rgb);
+        }
+    cameraError /= 9.;
+    foregroundError /= 9.;
+    unwarpedError /= 9.;
+    // A shared background patch must match in both frames along the camera displacement
+    // and must match better than either the local foreground or an unwarped patch.
+    float confidence = (1. - smoothstep(4., 12., cameraError)) *
+                       smoothstep(2., 9., min(foregroundError, unwarpedError) - cameraError);
+    return vec4(confidence * smoothstep(30., 45., sweptPixels) * smoothstep(.60, .85, camera.z));
+}
+//#endif
+//!HOOK FRAME_MIX
+//!BIND HOOKED
+//#if NATIVE_LAYER_OWNERSHIP
+//!BIND CAMERA_MATCH
+//!BIND CAMERA_REVEAL
+//!BIND OCC_SCENE_PAN
+//#endif
+//#if NATIVE_SILHOUETTE
+//!BIND LAYER_MODELS
+//!BIND LAYER_OWNER
+//#endif
+//#if !HALO_MASK_VIEW
 //!BIND SCENE_DIFF
 //#if PRODUCTION
 //!BIND SCENE_RES
@@ -6267,11 +6915,16 @@ vec4 hook() {
 //!BIND OS_TD
 //#endif
 //#endif
+//#endif
+//#if HALO_MASK
+//!BIND OCC_MASK
+//#endif
 //!SAVE FRAME_MIX
 //!WIDTH HOOKED.w
 //!HEIGHT HOOKED.h
 //!DESC [bi] motion-compensated warp
 
+//#if !HALO_MASK_VIEW
 // The final warp: each output pixel samples A at p - flow*t and B at p + flow*(1-t) along the half-res A->B flow,
 // and blends them by mix_t; at a scene cut it shows the nearer source frame instead. In PRODUCTION the coherence
 // gate, WARP_VOTE's winner and ONE_SIDED's decisions adjust that blend.
@@ -6358,7 +7011,16 @@ vec4 sym_warp(vec2 x, vec4 plain) {
     return (two_a * mix(aa, ab, t) + two_b * mix(ba, bb, t) + w_p * plain) / (two_a + two_b + w_p);
 }
 //#endif
+//#endif
+//#if NATIVE_SILHOUETTE
+vec4 native_output() {
+//#else
 vec4 hook() {
+//#endif
+//#if HALO_MASK_VIEW
+    float mask = mix_t > 0.01 && mix_t < 0.99 ? OCC_MASK_tex(HOOKED_pos).r : 0.0;
+    return vec4(vec3(mask), 1.0);
+//#else
     // Too different to blend: reproduce the cut instead of averaging across
     // it. See the SCENE-CUT GATE note above for why a hard switch is correct
     // here and was not for occlusion.
@@ -6438,4 +7100,111 @@ vec4 hook() {
     }
 //#endif
 //#endif
+//#endif
 }
+//#if NATIVE_SILHOUETTE
+vec4 silhouette_draw(vec2 position, vec4 original) {
+    // The native cut gate chooses the nearer source. OCC_MASK is zero across the
+    // whole pair at that cut, including both displaced mask samples below.
+    float mask = OCC_MASK_tex(position).r;
+    if (mix_t <= 0.001 || mix_t >= 0.999)
+        return original;
+    vec4 motions = LAYER_MODELS_tex(position);
+    if (length(motions.zw) < 18.0 || length(motions.zw - motions.xy) < 23.0)
+        return original;
+    vec2 foregroundUV = motions.xy * HOOKED_pt, backgroundUV = motions.zw * HOOKED_pt;
+    vec2 halfSeparation = (backgroundUV - foregroundUV) * 0.50;
+    mask = max(mask, 0.95 * max(OCC_MASK_tex(position + halfSeparation).r,
+                                OCC_MASK_tex(position - halfSeparation).r));
+    if (mask < 0.01)
+        return original;
+    vec2 backgroundA = position - mix_t * backgroundUV, backgroundB = position + (1.0 - mix_t) * backgroundUV;
+    float foregroundCoverage = LAYER_OWNER_tex(position - mix_t * foregroundUV).r;
+    vec4 foregroundColor = mix(HOOKED_tex(position - mix_t * foregroundUV),
+                               NEXT_tex(position + (1.0 - mix_t) * foregroundUV), mix_t);
+    vec2 foregroundA = position - mix_t * foregroundUV;
+    vec2 layerSeparation = (motions.zw - motions.xy) * HOOKED_pt;
+    float positiveCoverage = 0.0, negativeCoverage = 0.0;
+    for (int k = 1; k <= 3; k++) {
+        positiveCoverage += LAYER_OWNER_tex(foregroundA + float(k) * 0.45 * layerSeparation).r;
+        negativeCoverage += LAYER_OWNER_tex(foregroundA - float(k) * 0.45 * layerSeparation).r;
+    }
+    // A single silhouette must persist on one side at several distances. A thin object with
+    // two edges inside this window cannot support the half-plane assumption.
+    float interiorSupport = smoothstep(1.0, 2.4, max(positiveCoverage, negativeCoverage));
+    float exteriorSupport = 1.0 - smoothstep(0.40, 1.40, min(positiveCoverage, negativeCoverage));
+    // At short displacements the newly exposed strip is narrower than the evidence window.
+    // Use the ordinary warp near the source instants and on these narrow strips.
+    float sweptWidth = min(mix_t, 1.0 - mix_t) * length(motions.zw - motions.xy);
+    mask *= interiorSupport * exteriorSupport * smoothstep(18.0, 30.0, sweptWidth);
+    if (mask < 0.01)
+        return original;
+    // The sign identifies which source shows the background behind this edge.
+    // Choose the colour from that endpoint. Blend both frames for foreground.
+    float orientation = positiveCoverage - negativeCoverage;
+    float sourceAWeight = smoothstep(-0.5, 0.5, orientation);
+    vec4 backgroundColor = mix(NEXT_tex(backgroundB), HOOKED_tex(backgroundA), sourceAWeight);
+    mask *= smoothstep(0.15, 0.75, abs(orientation));
+    // Thin foreground structures may already have a consistent two-frame match in the native warp.
+    // Retain that output where both source patches support its motion and its colour.
+    for (int side = 0; side < 2; side++) {
+        vec2 motionPixels = side == 0 ? FLOW_H_AB_tex(position).xy * 2.0 : -FLOW_H_BA_tex(position).xy * 2.0;
+        vec2 sourceGuess = side == 0 ? position - mix_t * motionPixels * HOOKED_pt
+                                     : position + (1.0 - mix_t) * motionPixels * HOOKED_pt;
+        motionPixels = side == 0 ? FLOW_H_AB_tex(sourceGuess).xy * 2.0 : -FLOW_H_BA_tex(sourceGuess).xy * 2.0;
+        vec2 motionA = position - mix_t * motionPixels * HOOKED_pt,
+             motionB = position + (1.0 - mix_t) * motionPixels * HOOKED_pt;
+        float roundTripError = max(length(FLOW_H_AB_tex(motionA).xy * 2.0 - motionPixels),
+                                   length(FLOW_H_BA_tex(motionB).xy * 2.0 + motionPixels));
+        if (roundTripError > 6.0)
+            continue;
+        vec3 colorA = HOOKED_tex(motionA).rgb, colorB = NEXT_tex(motionB).rgb;
+        float colorError = dot(max(abs(colorA - original.rgb), abs(colorB - original.rgb)), vec3(85.0));
+        float colorAgreement = 1.0 - smoothstep(3.0, 10.0, colorError);
+        mask *= 1.0 - colorAgreement * (1.0 - smoothstep(2.0, 6.0, roundTripError));
+    }
+    return mix(original, mix(backgroundColor, foregroundColor, foregroundCoverage), mask);
+}
+
+//#if NATIVE_LAYER_OWNERSHIP
+vec4 draw_owned_background() {
+    vec2 position = HOOKED_pos;
+    vec4 silhouette = silhouette_draw(position, native_output());
+    if (mix_t <= 0.01 || mix_t >= 0.99)
+        return silhouette;
+    vec4 ownership = CAMERA_REVEAL_tex(position);
+    float signedWeight = ownership.x - ownership.y;
+    float weight = abs(signedWeight);
+    if (weight < 0.002)
+        return silhouette;
+    vec2 backgroundUV = OCC_SCENE_PAN_tex(vec2(0.5)).xy * HOOKED_pt;
+    vec2 foregroundUV = ownership.zw * HOOKED_pt;
+    vec3 colourA = HOOKED_tex(position - mix_t * foregroundUV).rgb,
+         colourB = NEXT_tex(position + (1.0 - mix_t) * foregroundUV).rgb;
+    // Keep the existing reconstruction where both foreground-warped images support it.
+    float foregroundError =
+        dot(max(abs(colourA - silhouette.rgb), abs(colourB - silhouette.rgb)), vec3(85.0));
+    weight *= smoothstep(2., 8., foregroundError);
+    vec4 background = signedWeight > 0. ? NEXT_tex(position + (1. - mix_t) * backgroundUV)
+                                        : HOOKED_tex(position - mix_t * backgroundUV);
+    return mix(silhouette, background, weight);
+}
+
+vec4 hook() {
+    vec2 position = HOOKED_pos;
+    vec4 ownedBackground = draw_owned_background();
+    float weight = CAMERA_MATCH_tex(position).r;
+    if (weight < .002)
+        return ownedBackground;
+    vec2 cameraUV = OCC_SCENE_PAN_tex(vec2(.5)).xy * HOOKED_pt;
+    vec4 sourceA = HOOKED_tex(position - mix_t * cameraUV),
+         sourceB = NEXT_tex(position + (1. - mix_t) * cameraUV);
+    // Recheck colours at full resolution before blending the two aligned sources.
+    float colorDifference = dot(abs(sourceA.rgb - sourceB.rgb), vec3(85.));
+    return mix(ownedBackground, mix(sourceA, sourceB, mix_t),
+               weight * (1. - smoothstep(7., 18., colorDifference)));
+}
+//#else
+vec4 hook() { return silhouette_draw(HOOKED_pos, native_output()); }
+//#endif
+//#endif
