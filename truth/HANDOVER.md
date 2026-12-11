@@ -1,7 +1,7 @@
 # Handover: the truth suite, RIFE with the bend, and the road to a method of our own (2026-12-11)
 
 Read this, then `truth/README.md` (how to run everything) and `truth/STATE.md` (the full record, checkpoints 1–11).
-Nothing in `truth/` is committed yet.
+`truth/` is committed on `main`; both repositories have no branches but `main` (2026-12-11).
 
 ## What the project is now
 
@@ -52,7 +52,7 @@ Results, in dB:
   what the jerk implies) may catch it. Check that such a guard keeps the pan-start gains.
 - **To watch:** `hard-20261210/watch/*-released-over-released-cubic*.mp4`, RIFE on top, at full and half speed.
 
-### In Cadence: done on a branch, timed real time (2026-12-11)
+### In Cadence: on main, timed real time (2026-12-11)
 
 The owner said: "if RIFE + bend is still real time performant it should go into Cadence."
 
@@ -69,8 +69,7 @@ The owner said: "if RIFE + bend is still real time performant it should go into 
     - detail unchanged.
   - `truth/metal/check_halfbend.py`: Metal against the reference, every stage within 5e-4, pictures within one
     8-bit level.
-- **Cadence:** branch `claude/rife-bend`, worktree `~/Developer/Cadence/.claude/worktrees/rife-bend`, made from
-  `main`. Not committed, not installed.
+- **Cadence:** on `main` (commit c5ef90c, "RIFE: the bend ..."). Not installed.
   - `Player/Sources/Cadence/RIFEEngine.swift` carries halfbend.metal verbatim. `--no-bend` turns the bend off.
   - CADENCE.md's last section records everything.
   - In the player, Cadence's own in-betweens of a half-rate pan clip gain +1.0 dB on average against the
@@ -86,7 +85,7 @@ The owner said: "if RIFE + bend is still real time performant it should go into 
   - Cadence's `mac-tests.sh rife` group. The script asks the keychain for a signing identity, which this session
     must not do; the owner can run it, or a session allowed to.
   - The owner's look at the bent player.
-  - Commit and install, at the owner's word.
+  - Install, at the owner's word.
 
 ## The goal: an independent method that isn't RIFE
 
@@ -134,5 +133,5 @@ Ideas not tried:
 - **GPU memory:** every GPU tool goes through `host.device()`, which takes a lock (one GPU job at a time) and caps
   the process at 7.1 GB. On 2026-12-10 two 1080p jobs at once wired 14.7 of 16 GB and panicked the machine. Don't
   raise the cap; free memory in the job.
-- **Leave the other uncommitted files alone:** `HANDOVER.md`, `interpolation/n-directional/` (generator, shader,
-  OPTIMISATIONS.md) are from other work.
+- **One branch only.** The owner wants no branches: work on `main` in both repositories. Two unmerged n-frame
+  experiments and Cadence's D-acc engine are kept as tags (`archive/*`).

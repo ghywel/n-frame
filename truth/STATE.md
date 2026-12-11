@@ -782,3 +782,18 @@ for the released weights and pilot-a2 (`coreml.txt`). Expected to end about 22:3
     at 35, -1.5 at 143.
   - Timed quiet, 23.976 → 60: late 0 everywhere. Job 14.7 → 16.4 ms at 1152 rows, 12.0 → 12.8 at 896.
   - The log is `hard-20261210/timing-bend-20261211.log`.
+
+## Checkpoint 14 (2026-12-11, about 14:10) — committed, and no branches
+
+- **n-frame `main`:**
+  - 6c33d99: the 1 December opt-in native-silhouette shader work, left uncommitted before.
+  - 38ef7ed: `truth/`.
+  - Then this documentation fix.
+  - Local `main` is 6 or more commits ahead of `origin/main`; not pushed.
+  - The remote still has `origin/claude/n-frame-continuation-78edad`.
+  - Unmerged branches are kept as tags: `archive/nframe-edges`, `archive/f16-nearest`.
+- **Cadence `main`:** c5ef90c, the bend (fast-forward). Unmerged D-acc is kept as `archive/dacc-engine`; every
+  other branch was already merged and is deleted. The Cadence checkout was switched from `claude/engine-speed` to
+  `main`.
+- **Worktrees:** three clean, detached worktrees of earlier Claude sessions remain in each repository's
+  `.claude/worktrees/`. They hold no branch.
